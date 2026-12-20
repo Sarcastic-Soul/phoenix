@@ -87,7 +87,9 @@ class LiveSystemTest(unittest.TestCase):
     """`up` in the background, then every other command against it."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
+        # Windows can hold a file open for a moment after its process
+        # exits; don't fail the test over the temp folder.
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(tmp.cleanup)
         self.data_dir = tmp.name
         self.log = open(os.path.join(tmp.name, "up.log"), "w+",
@@ -114,17 +116,30 @@ class LiveSystemTest(unittest.TestCase):
         self.fail(f"system did not start:\n{self.log.read()}")
 
     def _children(self) -> List[int]:
-        return list(self.cluster["pids"].values())
+        """Every child pid seen: at start-up and in the latest cluster.json.
+
+        A child restarted after `kill worker` has a new pid, so the list
+        from start-up alone would miss it.
+        """
+        pids = set(self.cluster["pids"].values())
+        try:
+            with open(os.path.join(self.data_dir, "cluster.json"),
+                      encoding="utf-8") as fh:
+                pids.update(json.load(fh)["pids"].values())
+        except (OSError, ValueError, KeyError):
+            pass
+        return sorted(pids)
 
     def _kill_everything(self) -> None:
+        children = self._children()  # Read before the supervisor goes.
         if self.up.poll() is None:
             self.up.kill()
         self.up.wait(timeout=10)
         deadline = time.monotonic() + 10
-        while (any(procutil.pid_alive(pid) for pid in self._children())
+        while (any(procutil.pid_alive(pid) for pid in children)
                and time.monotonic() < deadline):
             time.sleep(0.1)
-        for pid in self._children():  # Last resort; should not be needed.
+        for pid in children:  # Last resort; should not be needed.
             if procutil.pid_alive(pid):
                 os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
 
