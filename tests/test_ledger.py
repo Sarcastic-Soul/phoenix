@@ -1,0 +1,121 @@
+"""Tests for the side-effect ledger's fencing and duplicate checks."""
+
+import os
+import tempfile
+import unittest
+
+from phoenix import ledger as ledger_lib
+
+DEBIT = {"type": "debit", "account": "acct-01", "amount": 5}
+
+
+class LedgerTestCase(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self._tmp.name, "ledger.db")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def open(self, safe: bool = True) -> ledger_lib.Ledger:
+        ledger = ledger_lib.Ledger(self.path, safe=safe)
+        self.addCleanup(ledger.close)
+        return ledger
+
+
+class SafeModeTest(LedgerTestCase):
+
+    def test_first_apply_changes_balance(self) -> None:
+        ledger = self.open()
+        outcome, result = ledger.apply("wf-1/0", 1, DEBIT)
+        self.assertEqual(outcome, ledger_lib.APPLIED)
+        self.assertEqual(result["balance"], 995)
+
+    def test_retry_with_same_key_is_deduped_and_returns_saved_result(
+            self) -> None:
+        ledger = self.open()
+        _, first = ledger.apply("wf-1/0", 1, DEBIT)
+        outcome, second = ledger.apply("wf-1/0", 2, DEBIT)
+        self.assertEqual(outcome, ledger_lib.DEDUPED)
+        self.assertEqual(second, first)
+        self.assertEqual(ledger.audit()["applied_more_than_once"], [])
+
+    def test_older_token_after_newer_one_is_rejected(self) -> None:
+        ledger = self.open()
+        ledger.apply("wf-1/0", 7, DEBIT)
+        outcome, result = ledger.apply("wf-1/0", 3, DEBIT)
+        self.assertEqual(outcome, ledger_lib.STALE)
+        self.assertIsNone(result)
+
+    def test_zombie_arriving_first_still_applies_once(self) -> None:
+        # A stalled worker (token 3) reaches the ledger before its
+        # replacement (token 4): the effect happens once, and the
+        # replacement gets the saved result.
+        ledger = self.open()
+        self.assertEqual(ledger.apply("k", 3, DEBIT)[0], ledger_lib.APPLIED)
+        self.assertEqual(ledger.apply("k", 4, DEBIT)[0], ledger_lib.DEDUPED)
+        self.assertEqual(ledger.audit()["applied_keys"], 1)
+
+    def test_attempts_are_counted_by_outcome(self) -> None:
+        ledger = self.open()
+        ledger.apply("k", 5, DEBIT)
+        ledger.apply("k", 6, DEBIT)
+        ledger.apply("k", 1, DEBIT)
+        self.assertEqual(
+            ledger.audit()["attempts"],
+            {ledger_lib.APPLIED: 1, ledger_lib.DEDUPED: 1,
+             ledger_lib.STALE: 1})
+
+    def test_balanced_transfer_conserves_money(self) -> None:
+        ledger = self.open()
+        ledger.apply("t/0", 1, DEBIT)
+        ledger.apply("t/1", 2, {"type": "credit", "account": "acct-02",
+                                "amount": 5})
+        audit = ledger.audit()
+        self.assertEqual(audit["total_balance"], audit["expected_total"])
+
+    def test_state_survives_reopen(self) -> None:
+        self.open().apply("k", 1, DEBIT)
+        self.assertEqual(self.open().apply("k", 2, DEBIT)[0],
+                         ledger_lib.DEDUPED)
+
+
+class UnsafeModeTest(LedgerTestCase):
+
+    def test_unsafe_mode_applies_duplicates_and_audit_sees_them(self) -> None:
+        ledger = self.open(safe=False)
+        ledger.apply("wf-1/0", 1, DEBIT)
+        ledger.apply("wf-1/0", 2, DEBIT)
+        audit = ledger.audit()
+        self.assertEqual(audit["applied_more_than_once"],
+                         [{"key": "wf-1/0", "times": 2}])
+        self.assertNotEqual(audit["total_balance"], audit["expected_total"])
+
+
+class ValidationTest(LedgerTestCase):
+
+    def test_bad_operations_are_refused_and_not_recorded(self) -> None:
+        ledger = self.open()
+        bad_ops = [
+            None,
+            [],
+            {"type": "steal"},
+            {"type": "debit", "account": "nobody", "amount": 1},
+            {"type": "debit", "account": "acct-01", "amount": 0},
+            {"type": "debit", "account": "acct-01", "amount": -3},
+            {"type": "debit", "account": "acct-01", "amount": 1.5},
+            {"type": "debit", "account": "acct-01", "amount": True},
+            {"type": "debit", "account": "acct-01", "amount": "5"},
+            {"type": "notify", "message": ""},
+            {"type": "notify", "message": "x" * 501},
+        ]
+        for op in bad_ops:
+            with self.subTest(op=op):
+                with self.assertRaises(ledger_lib.InvalidOperation):
+                    ledger.apply("k", 1, op)
+        self.assertEqual(ledger.audit()["attempts"][ledger_lib.APPLIED], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
