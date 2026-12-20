@@ -6,6 +6,8 @@ verifier that never fails proves nothing.
 """
 
 import unittest
+from typing import Any, Dict, List
+from unittest import mock
 
 from phoenix import chaos
 from tests import support
@@ -39,6 +41,73 @@ class KillScheduleTest(unittest.TestCase):
 
     def test_window_shorter_than_first_gap_has_no_kills(self) -> None:
         self.assertEqual(chaos.kill_schedule(1, 0.1, 10.0, _WORKERS), [])
+
+
+class _FakeSystem:
+    coordinator_url = "http://coordinator"
+    ledger_url = "http://ledger"
+
+
+def _healthy_replies(url: str) -> Any:
+    """What a settled system with one finished transfer answers."""
+    if url.endswith("/state"):
+        return {"counts": {"RUNNING": 0, "COMPLETED": 1, "FAILED": 0},
+                "event_totals": {}}
+    if url.endswith("/export"):
+        return [{"id": "t1", "status": "COMPLETED",
+                 "input": {"from": "acct-00", "to": "acct-01", "amount": 5},
+                 "done_steps": [{"idx": 0, "name": "debit"},
+                                {"idx": 1, "name": "credit"}]}]
+    return {"applied_more_than_once": [], "applied_key_list": ["t1/0", "t1/1"],
+            "balances": {"acct-00": 995, "acct-01": 1005},
+            "starting_balances": {"acct-00": 1000, "acct-01": 1000},
+            "total_balance": 2000, "expected_total": 2000,
+            "attempts": {"applied": 2, "deduped": 0, "stale": 0}}
+
+
+class ChaosReportTest(unittest.TestCase):
+    """The verifier's own checks, on canned replies (no processes)."""
+
+    def _report(self, accepted: int, rejected: List[str]) -> Dict[str, Any]:
+        # pylint: disable-next=protected-access
+        submitter = chaos._Submitter("http://coordinator")
+        submitter.accepted, submitter.rejected = accepted, rejected
+        with mock.patch.object(chaos, "_fetch",
+                               lambda _system, url: _healthy_replies(url)):
+            return chaos._build_report(  # pylint: disable=protected-access
+                chaos.Config("unused"), _FakeSystem(), [],
+                {"worker": 1, "coordinator": 0, "ledger": 0}, submitter,
+                settled_in=1.0)
+
+    def _failed(self, report: Dict[str, Any]) -> List[str]:
+        return [r["name"] for r in report["invariants"] if not r["ok"]]
+
+    def test_healthy_run_passes(self) -> None:
+        report = self._report(accepted=1, rejected=[])
+        self.assertTrue(report["passed"], self._failed(report))
+
+    def test_lost_submission_fails_the_run(self) -> None:
+        report = self._report(accepted=2, rejected=[])
+        self.assertFalse(report["passed"])
+        self.assertEqual(self._failed(report),
+                         ["every submission accounted for"])
+
+    def test_rejected_workload_fails_the_run(self) -> None:
+        report = self._report(accepted=1, rejected=["t2: 400 bad"])
+        self.assertFalse(report["passed"])
+        self.assertEqual(self._failed(report), ["no submission rejected"])
+
+    def test_run_that_never_settled_fails(self) -> None:
+        # pylint: disable-next=protected-access
+        submitter = chaos._Submitter("http://coordinator")
+        submitter.accepted = 1
+        with mock.patch.object(chaos, "_fetch",
+                               lambda _system, url: _healthy_replies(url)):
+            report = chaos._build_report(  # pylint: disable=protected-access
+                chaos.Config("unused"), _FakeSystem(), [],
+                {"worker": 0, "coordinator": 0, "ledger": 0}, submitter,
+                settled_in=None)
+        self.assertFalse(report["passed"])
 
 
 def _chaos(*extra_args: str) -> support.Run:

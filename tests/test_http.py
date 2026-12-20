@@ -4,12 +4,16 @@ A real coordinator and ledger run in this process on free ports, so these
 tests are fast and need no subprocesses.
 """
 
+import json
 import os
 import socket
+import urllib.error
+import urllib.request
 import tempfile
 import threading
 import unittest
 from typing import Any, Tuple
+from unittest import mock
 
 from phoenix import coordinator as coordinator_lib
 from phoenix import httpkit
@@ -26,6 +30,19 @@ def _start(server: httpkit.JsonServer) -> str:
     threading.Thread(target=server.serve_forever, kwargs={
         "poll_interval": 0.05}, daemon=True).start()
     return f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def _post_raw(url: str, body: bytes) -> Tuple[int, Any]:
+    """POSTs raw bytes with the test token (for bodies json.dumps refuses)."""
+    request = urllib.request.Request(url, data=body, method="POST")
+    request.add_header("Content-Type", "application/json")
+    request.add_header(httpkit.TOKEN_HEADER, TOKEN)
+    try:
+        with urllib.request.urlopen(request, timeout=5) as reply:
+            return reply.status, json.loads(reply.read())
+    except urllib.error.HTTPError as err:
+        with err:
+            return err.code, json.loads(err.read())
 
 
 def _raw(url: str, request: bytes) -> bytes:
@@ -124,6 +141,37 @@ class BadInputTest(ServersTestCase):
         status, _ = self.post("/workflows", GOOD)
         self.assertEqual(status, 201)
 
+    def test_true_is_not_a_fencing_token(self) -> None:
+        # JSON true would compare equal to token 1 if it slipped through.
+        self.post("/workflows", GOOD)
+        _, claimed = self.post("/claim", {"worker": "w1"})
+        self.assertEqual(claimed["task"]["fence"], 1)
+        for path, extra in (("/heartbeat", {}), ("/complete", {"result": 1}),
+                            ("/fail", {"error": "x"})):
+            with self.subTest(path):
+                status, _ = self.post(path, {"workflow_id": "tx-1", "idx": 0,
+                                             "fence": True, **extra})
+                self.assertEqual(status, 400)
+        self.assertEqual(self.store.snapshot()["event_totals"].get(
+            "step_done", 0), 0)
+
+    def test_nan_in_a_worker_report_is_refused(self) -> None:
+        self.post("/workflows", GOOD)
+        self.post("/claim", {"worker": "w1"})
+        raw = b'{"workflow_id": "tx-1", "idx": 0, "fence": 1, "result": NaN}'
+        status, _ = _post_raw(self.coordinator_url + "/complete", raw)
+        self.assertEqual(status, 400)
+        op = (b'{"key": "k/0", "fence": 1, "op": {"type": "credit", '
+              b'"account": "acct-01", "amount": NaN}}')
+        status, _ = _post_raw(self.ledger_url + "/apply", op)
+        self.assertEqual(status, 400)
+
+    def test_ledger_refuses_keys_with_control_characters(self) -> None:
+        op = {"type": "credit", "account": "acct-01", "amount": 5}
+        status, _ = self.post("/apply", {"key": "a\n", "fence": 1, "op": op},
+                              base=self.ledger_url)
+        self.assertEqual(status, 400)
+
     def test_forged_completion_with_token_zero_is_refused(self) -> None:
         # Token 0 never belongs to a lease, so it is refused outright.
         self.post("/workflows", GOOD)
@@ -154,6 +202,13 @@ class BadInputTest(ServersTestCase):
         cases = {
             "no length": (b"POST /workflows HTTP/1.1\r\nHost: x\r\n\r\n",
                           b"411"),
+            "chunked with a length too": (
+                b"POST /workflows HTTP/1.1\r\nHost: x\r\n"
+                b"Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"2\r\n{}\r\n0\r\n\r\n", b"411"),
+            "unicode digit length": (
+                "POST /workflows HTTP/1.1\r\nHost: x\r\n"
+                "Content-Length: \u00b2\r\n\r\n".encode("utf-8"), b"400"),
             "chunked": (b"POST /workflows HTTP/1.1\r\nHost: x\r\n"
                         b"Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0"
                         b"\r\n\r\n", b"411"),
@@ -183,6 +238,20 @@ class BadInputTest(ServersTestCase):
             self.assertIsInstance(httpkit.parse_json(deep), list)
         except ValueError:
             pass
+
+
+class LeaseSettingTest(unittest.TestCase):
+
+    def test_bad_lease_settings_fall_back_to_the_default(self) -> None:
+        default = coordinator_lib.LEASE_SECONDS
+        cases = {"nan": default, "inf": default, "0": default,
+                 "1e9": default, "abc": default, "": default, "1.5": 1.5}
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                with mock.patch.dict(os.environ,
+                                     {coordinator_lib.LEASE_ENV: text}):
+                    self.assertEqual(coordinator_lib.lease_from_env(),
+                                     expected)
 
 
 if __name__ == "__main__":
