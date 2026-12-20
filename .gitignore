@@ -1,0 +1,25 @@
+# Runtime data: SQLite files, logs and chaos reports from local runs.
+.phoenix-data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+reports/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+
+# Secrets (none should exist, but never commit them)
+.env
+.env.*
+*.pem
