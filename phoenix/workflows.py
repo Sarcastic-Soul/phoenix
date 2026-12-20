@@ -94,7 +94,7 @@ def validate(submission: Any) -> Tuple[str, List[str], Dict[str, Any]]:
     workflow_id = submission.get("id")
     if workflow_id is None:
         workflow_id = f"wf-{uuid.uuid4().hex[:12]}"
-    elif not isinstance(workflow_id, str) or not _ID_PATTERN.match(
+    elif not isinstance(workflow_id, str) or not _ID_PATTERN.fullmatch(
             workflow_id):
         raise InvalidWorkflow(
             "id must be 1-64 characters: letters, digits, '.', '_' or '-'")
@@ -112,6 +112,12 @@ def validate(submission: Any) -> Tuple[str, List[str], Dict[str, Any]]:
     if len(set(steps)) != len(steps):
         # A step name is a checkpoint; two with one name would be ambiguous.
         raise InvalidWorkflow("step names must be unique")
+    if ("debit" in steps) != ("credit" in steps):
+        # Money only moves in pairs, so the books always balance once a
+        # workflow finishes. A lone debit would make money vanish.
+        raise InvalidWorkflow("debit and credit must be used together")
+    if "debit" in steps and steps.index("debit") > steps.index("credit"):
+        raise InvalidWorkflow("debit must come before credit")
 
     data = submission.get("input")
     if not isinstance(data, dict):
@@ -121,13 +127,20 @@ def validate(submission: Any) -> Tuple[str, List[str], Dict[str, Any]]:
     if missing:
         raise InvalidWorkflow(
             f"input is missing: {', '.join(sorted(missing))}")
+    unknown = set(data) - needed
+    if unknown:
+        # Only fields a step uses are kept, so nothing unchecked (huge or
+        # deeply nested values) is stored or sent on.
+        raise InvalidWorkflow(
+            f"input has unknown fields: {', '.join(sorted(unknown)[:5])}")
     _check_input_values(data)
     return workflow_id, steps, data
 
 
 def _check_input_values(data: Dict[str, Any]) -> None:
     for field in ("from", "to"):
-        if field in data and data[field] not in ledger.DEFAULT_ACCOUNTS:
+        if field in data and (not isinstance(data[field], str) or
+                              data[field] not in ledger.DEFAULT_ACCOUNTS):
             raise InvalidWorkflow(
                 f"{field} must be a known account, e.g. acct-01; "
                 f"got {data[field]!r}")

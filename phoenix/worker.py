@@ -22,7 +22,7 @@ Faults can be injected on purpose for the chaos verifier:
   token is out of date.
 * crash at: exit at one exact point, "before" or "after" the effect of one
   named step, on that step's first attempt only. Used by the crash-point
-  tests to prove each failure window on its own, without luck involved.
+  tests to check each failure window on its own, without luck involved.
 """
 
 import os
@@ -94,7 +94,6 @@ class _Heartbeat:
         self._interval = interval
         self._stop = threading.Event()
         self.paused = threading.Event()
-        self.lost = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def __enter__(self) -> "_Heartbeat":
@@ -111,7 +110,10 @@ class _Heartbeat:
                 continue
             try:
                 if not self._beat():
-                    self.lost.set()
+                    # The lease was taken over. Stop beating, but let the
+                    # step carry on: the ledger and the coordinator check
+                    # its fencing token and decide whether its work counts.
+                    # That is what the stall fault exercises.
                     return
             except httpkit.Unreachable:
                 pass  # Coordinator down; keep trying until it returns.
@@ -119,37 +121,46 @@ class _Heartbeat:
 
 def _retry(action: Callable[[], Tuple[int, Any]], deadline: float,
            rng: random.Random) -> Optional[Tuple[int, Any]]:
-    """Calls `action` until it gets any HTTP answer or the deadline passes.
+    """Calls `action` until it gets a non-5xx answer or the deadline passes.
 
-    Backoff doubles from 50 ms up to 1 s, with jitter so that many workers
-    reconnecting at once do not retry in lockstep.
+    A 5xx is treated like an outage: the service may be mid-restart, and
+    the request is safe to repeat. Backoff doubles from 50 ms up to 1 s,
+    with jitter so that many workers reconnecting at once do not retry in
+    lockstep.
     """
     delay = 0.05
     while True:
         try:
-            return action()
+            answer = action()
+            if answer[0] < 500:
+                return answer
         except httpkit.Unreachable:
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(delay * (0.5 + rng.random()))
-            delay = min(delay * 2, 1.0)
+            pass
+        # Unreachable, or a 5xx: wait and try again.
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(delay * (0.5 + rng.random()))
+        delay = min(delay * 2, 1.0)
 
 
 class Worker:
     """One worker process's main loop."""
 
     def __init__(self, name: str, coordinator_url: str, ledger_url: str,
-                 faults: Optional[Faults] = None) -> None:
+                 faults: Optional[Faults] = None,
+                 token: Optional[str] = None) -> None:
         self.name = name
         self.coordinator_url = coordinator_url
         self.ledger_url = ledger_url
         self.faults = faults or Faults()
+        self.token = token
         self._rng = random.Random()
         self.stop = threading.Event()
 
     def _post(self, base: str, path: str,
               body: Dict[str, Any]) -> Tuple[int, Any]:
-        return httpkit.call("POST", base + path, body, timeout=5.0)
+        return httpkit.call("POST", base + path, body, timeout=5.0,
+                            token=self.token)
 
     def run(self) -> None:
         """Claims and runs steps until `stop` is set."""

@@ -130,10 +130,14 @@ class Store:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
+                self._conn.execute("COMMIT")
             except BaseException:
-                self._conn.execute("ROLLBACK")
+                # Also covers a failed COMMIT (e.g. disk full). Without the
+                # rollback the connection would stay inside a transaction
+                # and every later BEGIN would fail.
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
-            self._conn.execute("COMMIT")
 
     @staticmethod
     def _event(conn: sqlite3.Connection, now: float, kind: str,
@@ -169,7 +173,8 @@ class Store:
                 "SELECT input, step_names FROM workflows WHERE id = ?",
                 (workflow_id,)).fetchone()
             if row is not None:
-                if row["input"] == input_json and row["step_names"] == names_json:
+                if (row["input"] == input_json
+                        and row["step_names"] == names_json):
                     return False
                 raise ConflictError(
                     f"workflow {workflow_id!r} already exists with different "
@@ -275,7 +280,7 @@ class Store:
         its token is the step's current token, even if the lease timed out,
         because no newer lease exists. Sending the same accepted completion
         again (a worker retrying after a lost reply) is accepted again with
-        no change.
+        no change. Token 0 means "never leased" and is always refused.
 
         Returns:
             ACCEPTED or STALE.
@@ -285,7 +290,7 @@ class Store:
                 "SELECT status, fence FROM steps "
                 "WHERE workflow_id = ? AND idx = ?",
                 (workflow_id, idx)).fetchone()
-            if step is None or step["fence"] != fence:
+            if step is None or fence < 1 or step["fence"] != fence:
                 self._event(conn, now, "stale_completion_rejected",
                             workflow_id, idx, fence)
                 return STALE
@@ -317,6 +322,8 @@ class Store:
 
         After MAX_HANDLER_FAILURES errors the whole workflow is marked
         FAILED, so a step that can never succeed does not loop forever.
+        Only a step that is still leased with this token can fail, so a
+        worker repeating its report after a lost reply counts once.
 
         Returns:
             ACCEPTED or STALE.
@@ -326,7 +333,8 @@ class Store:
                 "SELECT status, fence, failures FROM steps "
                 "WHERE workflow_id = ? AND idx = ?",
                 (workflow_id, idx)).fetchone()
-            if step is None or step["fence"] != fence or step["status"] == DONE:
+            if (step is None or fence < 1 or step["fence"] != fence
+                    or step["status"] != LEASED):
                 return STALE
             failures = step["failures"] + 1
             conn.execute(
@@ -371,9 +379,13 @@ class Store:
     def counts(self) -> Dict[str, int]:
         """Returns the number of workflows in each state."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT status, COUNT(*) AS n FROM workflows GROUP BY status"
-            ).fetchall()
+            return self._counts()
+
+    def _counts(self) -> Dict[str, int]:
+        """counts() without the lock, for callers that already hold it."""
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) AS n FROM workflows GROUP BY status"
+        ).fetchall()
         counts = {RUNNING: 0, COMPLETED: 0, FAILED: 0}
         counts.update({row["status"]: row["n"] for row in rows})
         return counts
@@ -403,6 +415,8 @@ class Store:
             done_steps = self._conn.execute(
                 "SELECT COUNT(*) FROM steps WHERE status = ?", (DONE,)
             ).fetchone()[0]
+            # Read under the same lock so counts and done_steps agree.
+            counts = self._counts()
         steps_by_workflow: Dict[str, List[Dict[str, Any]]] = {}
         for step in steps:
             steps_by_workflow.setdefault(step["workflow_id"], []).append(
@@ -410,7 +424,7 @@ class Store:
                  ("idx", "name", "status", "attempts", "fence",
                   "lease_owner")})
         return {
-            "counts": self.counts(),
+            "counts": counts,
             "done_steps": done_steps,
             "event_totals": {row["kind"]: row["n"] for row in event_totals},
             "workflows": [
@@ -420,3 +434,25 @@ class Store:
                 for wf in workflows],
             "events": [dict(event) for event in events],
         }
+
+    def export(self) -> List[Dict[str, Any]]:
+        """Returns every workflow with its input and finished step indexes.
+
+        The audit uses this to work out, independently of the ledger, what
+        every account balance should be and which effects should exist.
+        """
+        with self._lock:
+            workflows = self._conn.execute(
+                "SELECT id, status, input FROM workflows ORDER BY id"
+            ).fetchall()
+            done = self._conn.execute(
+                "SELECT workflow_id, idx, name FROM steps WHERE status = ? "
+                "ORDER BY workflow_id, idx", (DONE,)).fetchall()
+        done_by_workflow: Dict[str, List[Dict[str, Any]]] = {}
+        for step in done:
+            done_by_workflow.setdefault(step["workflow_id"], []).append(
+                {"idx": step["idx"], "name": step["name"]})
+        return [{"id": wf["id"], "status": wf["status"],
+                 "input": json.loads(wf["input"]),
+                 "done_steps": done_by_workflow.get(wf["id"], [])}
+                for wf in workflows]

@@ -7,11 +7,19 @@ happen once?" is decided and later checked.
 Every request carries an idempotency key (one per workflow step) and the
 fencing token of the lease that sent it. In safe mode the ledger:
 
-1. Rejects the request if a newer token has already been seen for that key.
-   This stops a zombie worker, one whose lease was taken over, from acting
-   after the worker that replaced it.
+1. Rejects the request if a newer token has already been seen *by the
+   ledger* for that key. This stops a zombie worker, one whose lease was
+   taken over, from acting after the worker that replaced it reached the
+   ledger. It cannot know about a newer lease that has not called yet: if
+   the zombie arrives first, its call is the one applied, and the newer
+   worker then gets the saved result from step 2. Either way the change
+   happens once.
 2. Returns the saved result if the key was already applied, without
-   applying it again. This is what makes a retried step harmless.
+   applying it again. This is what makes a retried step harmless, and it
+   is what the "applied once" guarantee actually rests on. Fencing adds
+   protection against late writes, which matters for changes that are not
+   safe to replay; for these transfers, dedup alone would keep the money
+   right.
 3. Otherwise applies the change and saves the result, in one transaction.
 
 Unsafe mode skips 1 and 2. It exists only so the chaos verifier can show it
@@ -102,10 +110,13 @@ class Ledger:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
+                self._conn.execute("COMMIT")
             except BaseException:
-                self._conn.execute("ROLLBACK")
+                # Also covers a failed COMMIT, which would otherwise leave
+                # the connection stuck inside a transaction.
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 raise
-            self._conn.execute("COMMIT")
 
     def apply(self, idem_key: str, fence: int,
               op: Dict[str, Any]) -> Tuple[str, Any]:
@@ -181,6 +192,11 @@ class Ledger:
                 "SELECT COUNT(DISTINCT idem_key) FROM effects").fetchone()[0]
             notifications = self._conn.execute(
                 "SELECT COUNT(*) FROM notifications").fetchone()[0]
+            balances = self._conn.execute(
+                "SELECT name, balance FROM accounts ORDER BY name").fetchall()
+            keys = self._conn.execute(
+                "SELECT DISTINCT idem_key FROM effects ORDER BY idem_key"
+            ).fetchall()
         attempt_counts = {APPLIED: 0, DEDUPED: 0, STALE: 0}
         attempt_counts.update({row["outcome"]: row["n"] for row in outcomes})
         return {
@@ -188,6 +204,9 @@ class Ledger:
             "total_balance": total,
             "expected_total": sum(DEFAULT_ACCOUNTS.values()),
             "applied_keys": applied_keys,
+            "applied_key_list": [row["idem_key"] for row in keys],
+            "balances": {row["name"]: row["balance"] for row in balances},
+            "starting_balances": dict(DEFAULT_ACCOUNTS),
             "notifications": notifications,
             "attempts": attempt_counts,
             "applied_more_than_once": [
@@ -211,7 +230,7 @@ def _validate_op(op: Any) -> None:
     if kind in ("debit", "credit"):
         account = op.get("account")
         amount = op.get("amount")
-        if account not in DEFAULT_ACCOUNTS:
+        if not isinstance(account, str) or account not in DEFAULT_ACCOUNTS:
             raise InvalidOperation(f"unknown account {account!r}")
         # bool is a subclass of int in Python; refuse it explicitly.
         if (not isinstance(amount, int) or isinstance(amount, bool)

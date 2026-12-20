@@ -5,8 +5,14 @@ route table, a request size limit and strict JSON parsing, so bad input gets
 a clear 4xx answer instead of a stack trace. The client side turns every
 network problem into one exception type, so callers have a single thing to
 retry on.
+
+Internal routes (the ones workers use) can require a shared per-run token in
+the X-Phoenix-Token header. The supervisor makes a fresh random token for
+each run and hands it to its children only, so another program on the same
+machine cannot claim steps, forge completions or write to the ledger.
 """
 
+import hmac
 import http.server
 import json
 import socket
@@ -14,11 +20,18 @@ import socketserver
 import sys
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 # Requests bigger than this are refused with 413. Workflow inputs are small;
 # anything larger is a mistake or an attack.
 MAX_BODY_BYTES = 64 * 1024
+
+TOKEN_HEADER = "X-Phoenix-Token"
+# The process environment variable the supervisor uses to pass the token.
+TOKEN_ENV = "PHOENIX_TOKEN"
+# Slow or stuck clients are dropped after this long, so they cannot hold
+# server threads forever.
+SOCKET_TIMEOUT_SECONDS = 10
 
 # A handler gets the parsed JSON body (None for GET) and returns
 # (status, json_body).
@@ -48,15 +61,21 @@ class JsonServer(http.server.ThreadingHTTPServer):
     Attributes:
         routes: Maps (method, path) to a handler.
         static: Maps a GET path to (content_type, bytes) served as-is.
+        token: If set, paths in `protected` need this token in the
+            X-Phoenix-Token header.
+        protected: Paths that require the token.
     """
 
     daemon_threads = True
 
     def __init__(self, port: int, routes: Dict[Tuple[str, str], Handler],
                  static: Optional[Dict[str, Tuple[str, bytes]]] = None,
-                 host: str = "127.0.0.1") -> None:
+                 host: str = "127.0.0.1", token: Optional[str] = None,
+                 protected: FrozenSet[str] = frozenset()) -> None:
         self.routes = routes
         self.static = static or {}
+        self.token = token
+        self.protected = protected
         super().__init__((host, port), _RequestHandler)
 
     def server_bind(self) -> None:
@@ -76,6 +95,9 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
 
     server: JsonServer
     protocol_version = "HTTP/1.1"
+    # socketserver applies this to the connection; http.server then drops a
+    # request that stalls (e.g. a body shorter than its Content-Length).
+    timeout = SOCKET_TIMEOUT_SECONDS
 
     def do_GET(self) -> None:  # http.server API, pylint: disable=invalid-name
         path = self.path.split("?", 1)[0]
@@ -95,15 +117,21 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         self._dispatch("POST", path, body)
 
     def _read_json_body(self) -> Any:
+        if self.headers.get("Transfer-Encoding"):
+            # We cannot skip a chunked body safely, so drop the connection
+            # rather than read its leftovers as the next request.
+            self.close_connection = True
+            raise HttpError(411, "chunked bodies are not supported; send "
+                            "Content-Length")
         length_header = self.headers.get("Content-Length")
         if length_header is None:
             raise HttpError(411, "Content-Length header is required")
-        try:
-            length = int(length_header)
-        except ValueError as err:
-            raise HttpError(400, "Content-Length is not a number") from err
-        if length < 0:
-            raise HttpError(400, "Content-Length is negative")
+        length_header = length_header.strip()
+        # int() would also accept "1_0" or "+5"; only plain digits are valid.
+        if not length_header.isascii() or not length_header.isdigit():
+            self.close_connection = True
+            raise HttpError(400, "Content-Length must be a whole number")
+        length = int(length_header)
         if length > MAX_BODY_BYTES:
             # Close the connection rather than read a huge body we refuse.
             self.close_connection = True
@@ -113,9 +141,16 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         if not raw:
             return {}
         try:
-            return json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            return parse_json(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as err:
             raise HttpError(400, f"body is not valid JSON: {err}") from err
+
+    def _authorised(self, path: str) -> bool:
+        if self.server.token is None or path not in self.server.protected:
+            return True
+        given = self.headers.get(TOKEN_HEADER, "")
+        return hmac.compare_digest(given.encode("utf-8", "replace"),
+                                   self.server.token.encode())
 
     def _dispatch(self, method: str, path: str, body: Any) -> None:
         handler = self.server.routes.get((method, path))
@@ -124,10 +159,20 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             status = 405 if path in known_paths else 404
             self._send_json(status, {"error": f"no route {method} {path}"})
             return
+        if not self._authorised(path):
+            self._send_json(401, {"error": f"{path} is internal; it needs "
+                                  f"this run's {TOKEN_HEADER}"})
+            return
         try:
             status, payload = handler(body)
         except HttpError as err:
             status, payload = err.status, {"error": err.message}
+        except UnicodeEncodeError:
+            # E.g. a lone surrogate (\ud800) that SQLite cannot store.
+            status, payload = 400, {"error": "text contains characters "
+                                    "that are not valid Unicode"}
+        except OverflowError:
+            status, payload = 400, {"error": "a number is out of range"}
         except Exception as err:  # pylint: disable=broad-except
             # Last line of defence: report, don't crash the server thread.
             sys.stderr.write(f"internal error on {method} {path}: {err!r}\n")
@@ -149,12 +194,31 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass  # The client went away; nothing useful to do.
 
-    def log_message(self, format: str, *args: Any) -> None:  # pylint: disable=redefined-builtin
+    # pylint: disable-next=redefined-builtin
+    def log_message(self, format: str, *args: Any) -> None:
         """Silences the default one-line-per-request access log."""
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not allowed in JSON")
+
+
+def parse_json(text: str) -> Any:
+    """Parses JSON strictly: no NaN or Infinity, and no crash on deep nesting.
+
+    Raises:
+        ValueError: For any invalid input, including nesting so deep that
+            Python's parser runs out of stack (RecursionError on 3.10-3.13).
+    """
+    try:
+        return json.loads(text, parse_constant=_reject_constant)
+    except RecursionError as err:
+        raise ValueError("JSON is nested too deeply") from err
+
+
 def call(method: str, url: str, body: Any = None,
-         timeout: float = 5.0) -> Tuple[int, Any]:
+         timeout: float = 5.0,
+         token: Optional[str] = None) -> Tuple[int, Any]:
     """Sends one JSON request.
 
     Args:
@@ -162,6 +226,7 @@ def call(method: str, url: str, body: Any = None,
         url: Full URL.
         body: JSON-serialisable body for POST.
         timeout: Seconds to wait for connect plus reply.
+        token: Sent as the X-Phoenix-Token header, for internal routes.
 
     Returns:
         (status, parsed JSON body or None). 4xx and 5xx are returned, not
@@ -175,11 +240,14 @@ def call(method: str, url: str, body: Any = None,
     request = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         request.add_header("Content-Type", "application/json")
+    if token is not None:
+        request.add_header(TOKEN_HEADER, token)
     try:
         with _OPENER.open(request, timeout=timeout) as response:
             return response.status, _parse(response.read())
     except urllib.error.HTTPError as err:
-        return err.code, _parse(err.read())
+        with err:  # Closes the response, which holds the socket.
+            return err.code, _parse(err.read())
     except (urllib.error.URLError, ConnectionError, socket.timeout,
             TimeoutError, ValueError) as err:
         raise Unreachable(f"{method} {url}: {err}") from err
@@ -194,12 +262,20 @@ def _parse(raw: bytes) -> Any:
         raise Unreachable(f"reply is not JSON: {err}") from err
 
 
-def free_port() -> int:
-    """Asks the OS for a free TCP port on localhost.
+def free_ports(count: int) -> List[int]:
+    """Asks the OS for `count` different free TCP ports on localhost.
 
-    There is a small window where another program could take the port
-    before we bind it. That is acceptable for a local demo.
+    All sockets stay open until every port is chosen, so the ports are
+    distinct. Another program could still take one before we bind it;
+    that small window is acceptable for a local demo.
     """
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    sockets = []
+    try:
+        for _ in range(count):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sockets.append(sock)
+            sock.bind(("127.0.0.1", 0))
+        return [sock.getsockname()[1] for sock in sockets]
+    finally:
+        for sock in sockets:
+            sock.close()

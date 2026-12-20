@@ -1,4 +1,4 @@
-"""The chaos verifier: break the system on purpose, then prove it held.
+"""The chaos verifier: break the system on purpose, then check that it held.
 
 A chaos run:
 
@@ -220,13 +220,43 @@ def _settle(config: Config, system: supervisor_lib.Supervisor,
     return None
 
 
+def _fetch(system: supervisor_lib.Supervisor, url: str,
+           timeout: float = 30.0) -> Any:
+    """GETs a URL, retrying while a just-restarted service comes back.
+
+    Keeps supervising meanwhile, so a service killed late in the run is
+    restarted rather than waited on forever.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            status, body = httpkit.call("GET", url, timeout=2.0)
+            if status == 200:
+                return body
+        except httpkit.Unreachable:
+            pass
+        if time.monotonic() >= deadline:
+            raise httpkit.Unreachable(f"{url} did not answer for "
+                                      f"{timeout:.0f}s")
+        system.watch_once()
+        time.sleep(0.2)
+
+
 def _build_report(config: Config, system: supervisor_lib.Supervisor,
                   schedule: List[Tuple[float, str]], kills: Dict[str, int],
                   submitter: _Submitter,
                   settled_in: Optional[float]) -> Dict[str, Any]:
-    _, state = httpkit.call("GET", system.coordinator_url + "/state")
-    _, ledger_audit = httpkit.call("GET", system.ledger_url + "/audit")
-    results = audit.check(state, ledger_audit)
+    state = _fetch(system, system.coordinator_url + "/state")
+    export = _fetch(system, system.coordinator_url + "/export")
+    ledger_audit = _fetch(system, system.ledger_url + "/audit")
+    results = audit.check(state, ledger_audit, export,
+                          expected_workflows=submitter.accepted)
+    # A workload the coordinator refused was never tested, so it fails
+    # the run instead of being silently dropped.
+    results.append(audit.Result(
+        "every submission accepted", not submitter.rejected,
+        f"{len(submitter.rejected)} rejected" if submitter.rejected
+        else "none rejected"))
     events = state["event_totals"]
     return {
         "seed": config.seed,

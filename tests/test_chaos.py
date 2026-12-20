@@ -5,15 +5,11 @@ end to end, once safe (must PASS) and once unsafe (must FAIL), because a
 verifier that never fails proves nothing.
 """
 
-import os
-import subprocess
-import sys
-import tempfile
 import unittest
 
 from phoenix import chaos
+from tests import support
 
-_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _WORKERS = ["worker-1", "worker-2", "worker-3"]
 
 
@@ -45,34 +41,39 @@ class KillScheduleTest(unittest.TestCase):
         self.assertEqual(chaos.kill_schedule(1, 0.1, 10.0, _WORKERS), [])
 
 
-def _run_chaos(*extra_args: str) -> subprocess.CompletedProcess:
-    with tempfile.TemporaryDirectory() as data_dir:
-        env = dict(os.environ, PYTHONPATH=_PROJECT_ROOT)
-        return subprocess.run(
-            [sys.executable, "-m", "phoenix", "--data-dir", data_dir,
-             "chaos", "--duration", "8", "--kill-every", "1",
-             "--rate", "2", *extra_args],
-            capture_output=True, text=True, env=env, timeout=300,
-            check=False)
+def _chaos(*extra_args: str) -> support.Run:
+    return support.run_phoenix("chaos", "--duration", "8", "--kill-every",
+                               "1", "--rate", "2", *extra_args, timeout=300)
 
 
 class ChaosRunTest(unittest.TestCase):
 
     def test_safe_run_passes(self) -> None:
-        result = _run_chaos("--seed", "4")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("kill -9", result.stdout)
+        result = _chaos("--seed", "4")
+        self.assertEqual(result.returncode, 0, result.output)
         self.assertIn("PASS  no effect applied twice", result.stdout)
+        report = result.chaos_report
+        self.assertIsNotNone(report)
+        # The seed is chosen so that every kind of process gets killed.
+        for target in ("worker", "coordinator", "ledger"):
+            self.assertGreater(report["kills"][target], 0, target)
+        self.assertGreater(report["workflows_submitted"], 0)
+        self.assertEqual(report["workflows_rejected"], [])
+        self.assertTrue(report["passed"])
 
     def test_unsafe_run_is_caught(self) -> None:
-        # A high crash-after-effect rate makes duplicates certain in practice:
-        # 16 workflows are 48 steps, and at 50% "no crash at all" is about a
-        # 1-in-280-trillion event.
-        result = _run_chaos("--seed", "4", "--unsafe",
-                            "--crash-after-effect", "0.5")
-        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        # A high crash-after-effect rate makes duplicates certain in
+        # practice: 16 workflows are 48 steps, and at 50% "no crash at
+        # all" is about a 1-in-280-trillion event. The deterministic
+        # version of this check is in test_crash_points.
+        result = _chaos("--seed", "4", "--unsafe",
+                        "--crash-after-effect", "0.5")
+        self.assertEqual(result.returncode, support.EXIT_INVARIANT_FAILED,
+                         result.output)
         self.assertIn("FAIL  no effect applied twice", result.stdout)
         self.assertIn("repeat these faults with", result.stdout)
+        self.assertIsNotNone(result.chaos_report["settled_in_seconds"],
+                             "must fail on the audit, not on a timeout")
 
 
 if __name__ == "__main__":

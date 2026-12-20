@@ -49,6 +49,22 @@ class SafeModeTest(LedgerTestCase):
         self.assertEqual(outcome, ledger_lib.STALE)
         self.assertIsNone(result)
 
+    def test_same_token_retry_is_deduped_not_fenced(self) -> None:
+        # A worker whose reply was lost retries with the same token. That
+        # is not a zombie, so it gets the saved result, not STALE.
+        ledger = self.open()
+        _, first = ledger.apply("wf-1/0", 5, DEBIT)
+        self.assertEqual(ledger.apply("wf-1/0", 5, DEBIT),
+                         (ledger_lib.DEDUPED, first))
+
+    def test_audit_reports_balances_and_keys(self) -> None:
+        ledger = self.open()
+        ledger.apply("wf-1/0", 1, DEBIT)
+        report = ledger.audit()
+        self.assertEqual(report["applied_key_list"], ["wf-1/0"])
+        self.assertEqual(report["balances"]["acct-01"], 995)
+        self.assertEqual(report["starting_balances"]["acct-01"], 1000)
+
     def test_zombie_arriving_first_still_applies_once(self) -> None:
         # A stalled worker (token 3) reaches the ledger before its
         # replacement (token 4): the effect happens once, and the

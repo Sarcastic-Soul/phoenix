@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PHOENIX live dashboard</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f5f3ee; --surface: #fbfaf6; --ink: #26221d; --muted: #6a6256;
+  --line: #ddd6c9; --line-soft: #e9e4d9;
+  --accent: #b84a0c; --accent-bg: #f8e6d9;
+  --ok: #2c6b4a; --ok-bg: #e0eee5;
+  --bad: #ae2a22; --bad-bg: #f6dedb;
+  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+  --sans: system-ui, -apple-system, "Segoe UI", "Helvetica Neue", sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1a1714; --surface: #211d19; --ink: #ebe5da; --muted: #a0978a;
+    --line: #3a342d; --line-soft: #2d2823;
+    --accent: #f0884a; --accent-bg: #3a2517;
+    --ok: #74c299; --ok-bg: #1d2f25;
+    --bad: #f08278; --bad-bg: #3a1f1c;
+  }
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body { margin: 0; color: var(--ink); font: 14px/1.45 var(--sans); }
+.wrap { max-width: 1280px; margin: 0 auto; padding: 20px 24px 40px; }
+code, .mono { font-family: var(--mono); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* header */
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; justify-content: space-between; }
+h1 { font: 700 28px/1.1 var(--serif); letter-spacing: .02em; margin: 0; }
+h1 span { color: var(--accent); }
+.pill { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px; border: 1px solid var(--line);
+  border-radius: 999px; font-size: 13px; background: var(--surface); }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+.pill.live .dot { background: var(--ok); }
+.pill.down { border-color: var(--bad); color: var(--bad); }
+.pill.down .dot { background: var(--bad); }
+.intro { margin: 8px 0 0; max-width: 78ch; color: var(--muted); font-size: 15px; }
+.intro code, .hint code { background: var(--surface); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; color: var(--ink); font-size: 13px; }
+.hint { margin: 6px 0 0; font-size: 13px; color: var(--muted); }
+
+/* banner */
+.banner { display: none; align-items: center; gap: 10px; margin: 16px 0 0; padding: 10px 14px; border-radius: 6px;
+  border: 1px solid var(--bad); background: var(--bad-bg); color: var(--bad); font-weight: 600; }
+.banner.show { display: flex; }
+.banner.ok { border-color: var(--ok); background: var(--ok-bg); color: var(--ok); }
+.banner svg { width: 20px; height: 20px; flex: none; }
+.banner .sub { font-weight: 400; margin-left: auto; font-size: 13px; }
+@media (prefers-reduced-motion: no-preference) { .banner.down svg { animation: spin 1.6s linear infinite; } }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* numbers strip */
+.strip { display: grid; grid-template-columns: repeat(4, 1fr); margin: 20px 0 0; border-block: 1px solid var(--line); }
+.strip > div { padding: 12px 16px; border-left: 1px solid var(--line-soft); }
+.strip > div:first-child { border-left: 0; padding-left: 0; }
+.num { font: 600 34px/1.1 var(--serif); font-variant-numeric: tabular-nums; }
+.lbl { color: var(--muted); font-size: 13px; }
+.num.bad { color: var(--bad); }
+.num.ok { color: var(--ok); }
+
+.safety { display: grid; grid-template-columns: repeat(4, 1fr); gap: 0 24px; margin: 16px 0 0; }
+.safety h2 { grid-column: 1 / -1; }
+.safety .num { font-size: 24px; }
+.safety .num.hot { color: var(--accent); }
+.safety .why { color: var(--muted); font-size: 12px; margin-top: 2px; }
+
+h2 { font: 600 12px/1 var(--sans); text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 10px; }
+
+.cols { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 32px; margin-top: 28px; }
+[hidden] { display: none !important; }
+.stale { opacity: .55; transition: opacity .2s; }
+.panelhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; }
+.panelhead h2 { margin: 0; }
+label.chk { font-size: 13px; color: var(--muted); display: inline-flex; gap: 6px; align-items: center; cursor: pointer; min-height: 24px; }
+.panelhead input { accent-color: var(--accent); }
+.empty { color: var(--muted); padding: 18px 0; }
+
+/* workflows */
+.wf { padding: 10px 0 12px; border-top: 1px solid var(--line); }
+.wf:last-child { border-bottom: 1px solid var(--line); }
+.wfhead { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.wfid { font: 600 13px var(--mono); max-width: 34ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag { font-size: 12px; font-weight: 600; padding: 1px 8px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); }
+.tag.RUNNING { color: var(--accent); background: var(--accent-bg); border-color: transparent; }
+.tag.COMPLETED { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+.tag.FAILED { color: var(--bad); background: var(--bad-bg); border-color: transparent; }
+.prog { color: var(--muted); font-size: 12px; margin-left: auto; font-variant-numeric: tabular-nums; }
+.err { color: var(--bad); font: 12px var(--mono); margin-top: 4px; overflow-wrap: anywhere; }
+.steps { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.step { flex: 1 1 130px; max-width: 220px; min-width: 120px; border: 1px solid var(--line); border-left-width: 4px; border-radius: 4px;
+  padding: 4px 8px; background: var(--surface); }
+.step .name { font: 600 13px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step .name i { font-style: normal; color: var(--muted); font-weight: 400; margin-right: 4px; }
+.step .meta { font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 0 8px; font-variant-numeric: tabular-nums; }
+.step.PENDING { border-left-color: var(--line); }
+.step.LEASED { border-left-color: var(--accent); background: var(--accent-bg); }
+.step.DONE { border-left-color: var(--ok); }
+.step .st { font-weight: 600; }
+.step.LEASED .st { color: var(--accent); }
+.step.DONE .st { color: var(--ok); }
+.step .retry { color: var(--accent); font-weight: 600; }
+.step.cur { outline: 1px solid var(--accent); }
+
+/* events */
+.ev { padding: 6px 0; border-top: 1px solid var(--line-soft); }
+.ev .l1 { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
+.ev time { font: 12px var(--mono); color: var(--muted); }
+.ev .kind { font-weight: 600; }
+.ev.hot .kind { color: var(--accent); }
+.ev.bad .kind { color: var(--bad); }
+.ev .ref { font: 12px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.ev .detail { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.evlist { max-height: 70vh; overflow: auto; }
+
+footer { margin-top: 28px; color: var(--muted); font-size: 12px; }
+
+@media (max-width: 900px) {
+  .cols { grid-template-columns: 1fr; gap: 24px; }
+  .strip, .safety { grid-template-columns: repeat(2, 1fr); }
+  .strip > div:nth-child(3) { border-left: 0; padding-left: 0; }
+  .safety { gap: 12px 24px; }
+  .wrap { padding: 16px 14px 32px; }
+  .banner .sub { margin-left: 0; }
+  .banner.show { flex-wrap: wrap; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>PHOENIX<span>.</span></h1>
+    <div id="conn" class="pill" role="status" aria-live="polite"><span class="dot"></span><span id="connText">Connecting...</span></div>
+  </header>
+  <p class="intro">Each row below is a money transfer, split into steps. A worker takes a step on a time-limited lease, does it once, and marks it done. Any process can be killed at any moment, and no transfer may be lost or applied twice.</p>
+  <p class="hint">Try: <code>python3 -m phoenix kill coordinator</code> then watch this page recover. You can also kill a worker with <code>python3 -m phoenix kill worker</code>.</p>
+
+  <div id="banner" class="banner" role="alert"><span id="bannerIcon"></span><span id="bannerText"></span><span id="bannerSub" class="sub"></span></div>
+
+  <div id="data" hidden>
+    <div class="strip" aria-label="Totals">
+      <div><div class="num" id="nRunning">0</div><div class="lbl">Transfers running</div></div>
+      <div><div class="num ok" id="nCompleted">0</div><div class="lbl">Transfers completed</div></div>
+      <div><div class="num" id="nFailed">0</div><div class="lbl">Transfers failed</div></div>
+      <div><div class="num" id="nSteps">0</div><div class="lbl">Steps finished</div></div>
+    </div>
+
+    <div class="safety" id="safety"><h2>What the crash protection did</h2></div>
+
+    <div class="cols">
+      <section aria-labelledby="wfh">
+        <div class="panelhead">
+          <h2 id="wfh">Transfers (newest 50)</h2>
+          <label class="chk"><input type="checkbox" id="hideDone"> Hide completed</label>
+        </div>
+        <div id="wfList"></div>
+      </section>
+      <section aria-labelledby="evh">
+        <div class="panelhead"><h2 id="evh">Event log (newest 50)</h2></div>
+        <div id="evList" class="evlist"></div>
+      </section>
+    </div>
+  </div>
+  <footer>Reads <code>GET /state</code> about every 500 ms. A fencing token ("fence") goes up each time a step is leased again, so a slow old worker cannot overwrite the new one.</footer>
+</div>
+
+<script>
+"use strict";
+(function () {
+  var POLL_MS = 500, TIMEOUT_MS = 2000;
+  var NS = "http://www.w3.org/2000/svg";
+  // Heroicons v2 outline (24x24) path data, inlined so the page works offline.
+  var ICONS = {
+    warn: "M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z",
+    check: "M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+    retry: "M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.992 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99"
+  };
+  var KINDS = {
+    submitted: ["Transfer submitted", ""],
+    leased: ["Step leased to a worker", ""],
+    lease_taken_over: ["Lease taken over", "hot"],
+    step_done: ["Step done", ""],
+    workflow_completed: ["Transfer completed", ""],
+    stale_completion_rejected: ["Stale completion rejected", "hot"],
+    step_error: ["Step error", "bad"],
+    workflow_failed: ["Transfer failed", "bad"],
+    recovered: ["Recovered after restart", "hot"]
+  };
+  var SAFETY = [
+    ["lease_taken_over", "Leases taken over", "A worker died or stalled, so another one took its step.", true],
+    ["stale_completion_rejected", "Stale completions rejected", "An old worker reported late and was refused by its fencing token.", true],
+    ["step_error", "Step errors", "A step failed and will be tried again.", false],
+    ["recovered", "Recoveries", "Unfinished work picked up after a coordinator restart.", true]
+  ];
+
+  var $ = function (id) { return document.getElementById(id); };
+  var lastJson = "", lastData = null, lastOkAt = 0, downSince = 0, failures = 0, backTimer = 0, loaded = false;
+
+  function num(v) { return typeof v === "number" && isFinite(v) ? v : 0; }
+  function str(v) { return v === null || v === undefined ? "" : String(v); }
+  function arr(v) { return Array.isArray(v) ? v : []; }
+  function obj(v) { return v && typeof v === "object" ? v : {}; }
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+  function icon(name) {
+    var s = document.createElementNS(NS, "svg");
+    s.setAttribute("viewBox", "0 0 24 24");
+    s.setAttribute("fill", "none");
+    s.setAttribute("stroke", "currentColor");
+    s.setAttribute("stroke-width", "1.5");
+    s.setAttribute("stroke-linecap", "round");
+    s.setAttribute("stroke-linejoin", "round");
+    s.setAttribute("aria-hidden", "true");
+    var p = document.createElementNS(NS, "path");
+    p.setAttribute("d", ICONS[name]);
+    s.appendChild(p);
+    return s;
+  }
+  function clock(sec) {
+    var d = new Date(num(sec) * 1000);
+    if (isNaN(d.getTime())) return "--:--:--";
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  function secs(ms) { return Math.max(0, Math.round(ms / 1000)); }
+
+  // ---- connection state -------------------------------------------------
+  function setConn(state, text) {
+    var c = $("conn");
+    c.className = "pill " + state;
+    $("connText").textContent = text;
+  }
+  function setBanner(kind, text, sub) {
+    var b = $("banner");
+    b.className = "banner show " + kind;
+    var holder = $("bannerIcon");
+    holder.replaceChildren(icon(kind === "down" ? "retry" : "check"));
+    $("bannerText").textContent = text;
+    $("bannerSub").textContent = sub || "";
+  }
+  function hideBanner() { $("banner").className = "banner"; }
+
+  function onFail() {
+    failures++;
+    if (!downSince) downSince = Date.now();
+    $("data").classList.add("stale");
+    clearTimeout(backTimer);
+    tickDown();
+  }
+  function tickDown() {
+    if (!downSince) return;
+    var n = secs(Date.now() - downSince);
+    setConn("down", "Unreachable");
+    setBanner("down", "Coordinator unreachable, retrying...",
+      "Down for " + n + "s." + (lastOkAt ? " Showing the last data we saw (" + clock(lastOkAt / 1000) + ")." : ""));
+    document.title = "PHOENIX - coordinator unreachable";
+  }
+  function onOk() {
+    var wasDown = downSince;
+    var downFor = secs(Date.now() - downSince);
+    downSince = 0; failures = 0; lastOkAt = Date.now();
+    $("data").classList.remove("stale");
+    setConn("live", "Live");
+    document.title = "PHOENIX live dashboard";
+    if (wasDown && loaded) {
+      setBanner("ok", "Coordinator is back. Workflows picked up where they left off.", "It was unreachable for about " + downFor + "s.");
+      clearTimeout(backTimer);
+      backTimer = setTimeout(hideBanner, 8000);
+    } else if (wasDown) {
+      hideBanner();
+    }
+  }
+
+  // ---- rendering --------------------------------------------------------
+  function renderStrip(d) {
+    var c = obj(d.counts);
+    $("nRunning").textContent = num(c.RUNNING);
+    $("nCompleted").textContent = num(c.COMPLETED);
+    var f = num(c.FAILED);
+    $("nFailed").textContent = f;
+    $("nFailed").className = "num" + (f > 0 ? " bad" : "");
+    $("nSteps").textContent = num(d.done_steps);
+  }
+  function renderSafety(d) {
+    var t = obj(d.event_totals), box = $("safety");
+    box.replaceChildren(box.firstElementChild || el("h2", "", "What the crash protection did"));
+    SAFETY.forEach(function (s) {
+      var n = num(t[s[0]]), w = el("div");
+      w.appendChild(el("div", "num" + (s[3] && n > 0 ? " hot" : ""), String(n)));
+      w.appendChild(el("div", "lbl", s[1]));
+      w.appendChild(el("div", "why", s[2]));
+      box.appendChild(w);
+    });
+  }
+  function stepNode(s, cur) {
+    s = obj(s);
+    var st = s.status === "LEASED" || s.status === "DONE" ? s.status : "PENDING";
+    var n = el("div", "step " + st + (cur ? " cur" : ""));
+    var name = el("div", "name");
+    name.appendChild(el("i", "", String(num(s.idx) + 1)));
+    name.appendChild(document.createTextNode(str(s.name) || "step"));
+    name.title = str(s.name);
+    n.appendChild(name);
+    var meta = el("div", "meta");
+    meta.appendChild(el("span", "st", st.toLowerCase()));
+    if (num(s.fence) > 0) meta.appendChild(el("span", "", "fence " + num(s.fence)));
+    if (num(s.attempts) > 1) meta.appendChild(el("span", "retry", "attempt " + num(s.attempts)));
+    if (s.lease_owner) meta.appendChild(el("span", "", str(s.lease_owner)));
+    n.appendChild(meta);
+    return n;
+  }
+  function renderWorkflows(d) {
+    var box = $("wfList"), hide = $("hideDone").checked;
+    var all = arr(d.workflows), frag = document.createDocumentFragment(), shown = 0;
+    all.forEach(function (w) {
+      w = obj(w);
+      var status = w.status === "COMPLETED" || w.status === "FAILED" ? w.status : "RUNNING";
+      if (hide && status === "COMPLETED") return;
+      shown++;
+      var steps = arr(w.steps), done = steps.filter(function (s) { return obj(s).status === "DONE"; }).length;
+      var row = el("div", "wf");
+      var head = el("div", "wfhead");
+      var id = el("span", "wfid", str(w.id) || "(no id)");
+      id.title = str(w.id);
+      head.appendChild(id);
+      head.appendChild(el("span", "tag " + status, status.toLowerCase()));
+      head.appendChild(el("span", "prog", done + " of " + steps.length + " steps done"));
+      row.appendChild(head);
+      if (w.error) row.appendChild(el("div", "err", str(w.error)));
+      var sl = el("div", "steps");
+      steps.forEach(function (s) { sl.appendChild(stepNode(s, status === "RUNNING" && obj(s).status !== "DONE" && obj(s).idx === w.current_step)); });
+      row.appendChild(sl);
+      frag.appendChild(row);
+    });
+    box.replaceChildren(frag);
+    if (!shown) {
+      box.appendChild(el("div", "empty", all.length
+        ? "All transfers are completed."
+        : "No transfers yet. Submit some with: python3 -m phoenix submit examples/transfer.json --count 30"));
+    }
+  }
+  function renderEvents(d) {
+    var box = $("evList"), frag = document.createDocumentFragment(), list = arr(d.events);
+    list.forEach(function (e) {
+      e = obj(e);
+      var k = KINDS[e.kind] || [str(e.kind) || "event", ""];
+      var row = el("div", "ev " + k[1]);
+      var l1 = el("div", "l1");
+      l1.appendChild(el("time", "", clock(e.at)));
+      l1.appendChild(el("span", "kind", k[0]));
+      var ref = "";
+      if (e.workflow_id) ref = str(e.workflow_id) + (e.idx !== null && e.idx !== undefined ? " / step " + (num(e.idx) + 1) : "");
+      if (e.fence !== null && e.fence !== undefined) ref += (ref ? " / " : "") + "fence " + num(e.fence);
+      if (ref) l1.appendChild(el("span", "ref", ref));
+      row.appendChild(l1);
+      if (e.detail) row.appendChild(el("div", "detail", str(e.detail)));
+      frag.appendChild(row);
+    });
+    box.replaceChildren(frag);
+    if (!list.length) box.appendChild(el("div", "empty", "No events yet."));
+  }
+  function render(d) {
+    d = obj(d);
+    renderStrip(d); renderSafety(d); renderWorkflows(d); renderEvents(d);
+    loaded = true;
+    $("data").hidden = false;
+  }
+
+  // ---- polling ----------------------------------------------------------
+  function poll() {
+    var ctl = typeof AbortController === "function" ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctl) ctl.abort(); }, TIMEOUT_MS);
+    var done = false;
+    // Safety net for browsers where abort does not reject the promise.
+    var hard = setTimeout(function () { finish(null); }, TIMEOUT_MS + 500);
+    function finish(data) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer); clearTimeout(hard);
+      try {
+        if (data === null) {
+          onFail();
+        } else {
+          onOk();
+          var j = JSON.stringify(data);
+          if (j !== lastJson) { lastJson = j; lastData = data; render(data); }
+        }
+      } catch (err) {
+        if (window.console) console.error(err);
+      }
+      setTimeout(poll, POLL_MS);
+    }
+    fetch("/state", { cache: "no-store", signal: ctl ? ctl.signal : undefined })
+      .then(function (r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function (data) { finish(data && typeof data === "object" ? data : null); })
+      .catch(function () { finish(null); });
+  }
+
+  $("hideDone").addEventListener("change", function () { if (lastData) render(lastData); });
+  setInterval(tickDown, 500);
+  poll();
+})();
+</script>
+</body>
+</html>

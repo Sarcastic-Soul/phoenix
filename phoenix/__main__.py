@@ -7,7 +7,7 @@ Commands:
   status   show workflow progress
   kill     hard-kill one process (coordinator, ledger, worker-N, worker)
   audit    check the invariants against a running system
-  chaos    kill processes at random for a while, then prove nothing broke
+  chaos    kill processes at random for a while, then check that nothing broke
 
 Exit codes: 0 success, 1 error, 2 bad usage, 3 an invariant failed,
 4 no running system found.
@@ -15,6 +15,7 @@ Exit codes: 0 success, 1 error, 2 bad usage, 3 an invariant failed,
 
 import argparse
 import json
+import math
 import os
 import random
 import signal
@@ -64,18 +65,26 @@ def _crash_at(text: str) -> str:
     return text
 
 
-def _positive_float(text: str) -> float:
-    value = float(text)
-    if value <= 0:
-        raise argparse.ArgumentTypeError("must be more than 0")
-    return value
+def _bounded_float(low: float, high: float) -> Any:
+    """An argparse type for a finite float with low < value <= high."""
+    def parse(text: str) -> float:
+        value = float(text)
+        if not math.isfinite(value) or not low < value <= high:
+            raise argparse.ArgumentTypeError(
+                f"must be a number above {low:g} and at most {high:g}")
+        return value
+    return parse
 
 
-def _positive_int(text: str) -> int:
-    value = int(text)
-    if value < 1:
-        raise argparse.ArgumentTypeError("must be 1 or more")
-    return value
+def _bounded_int(low: int, high: int) -> Any:
+    """An argparse type for a whole number from low to high."""
+    def parse(text: str) -> int:
+        value = int(text)
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(
+                f"must be from {low} to {high}")
+        return value
+    return parse
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -83,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="phoenix",
         description=("A durable workflow engine you can kill -9, plus a "
-                     "chaos verifier that proves it."))
+                     "chaos verifier that checks it."))
     parser.add_argument("--version", action="version",
                         version=f"phoenix {phoenix.__version__}")
     parser.add_argument("--data-dir", default=DEFAULT_DATA_DIR,
@@ -91,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="COMMAND")
 
     def add_system_options(sub: argparse.ArgumentParser) -> None:
-        sub.add_argument("--workers", type=_positive_int, default=3)
+        sub.add_argument("--workers", type=_bounded_int(1, 32), default=3)
         sub.add_argument("--unsafe", action="store_true",
                          help="turn OFF the ledger's fencing and dedup")
         sub.add_argument("--crash-after-effect", type=_probability,
@@ -108,7 +117,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     demo = commands.add_parser("demo", help="run a full demo and audit it")
     add_system_options(demo)
-    demo.add_argument("--workflows", type=_positive_int, default=20)
+    demo.add_argument("--workflows", type=_bounded_int(1, 10_000),
+                      default=20)
     demo.add_argument("--exit", action="store_true",
                       help="stop after the audit instead of staying up")
 
@@ -119,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     submit = commands.add_parser("submit", help="submit workflows from JSON")
     submit.add_argument("file", help="a workflow object or a list of them")
-    submit.add_argument("--count", type=_positive_int, default=1,
+    submit.add_argument("--count", type=_bounded_int(1, 100_000), default=1,
                         help="submit this many copies (ids get a suffix)")
 
     commands.add_parser("status", help="show workflow progress")
@@ -132,15 +142,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     chaos = commands.add_parser(
         "chaos", help="kill processes at random, then check every invariant")
-    chaos.add_argument("--duration", type=_positive_float, default=30.0,
+    chaos.add_argument("--duration", type=_bounded_float(0, 3600),
+                       default=30.0,
                        metavar="SECONDS", help="length of the chaos window")
     chaos.add_argument("--seed", type=int, default=None,
-                       help="fixes kills, workload and faults (default: random)")
-    chaos.add_argument("--kill-every", type=_positive_float, default=2.0,
+                       help="fixes kills, workload and faults "
+                            "(default: random)")
+    chaos.add_argument("--kill-every", type=_bounded_float(0.1, 3600),
+                       default=2.0,
                        metavar="SECONDS", help="average gap between kills")
-    chaos.add_argument("--rate", type=_positive_float, default=3.0,
+    chaos.add_argument("--rate", type=_bounded_float(0, 100), default=3.0,
                        help="workflows submitted per second")
-    chaos.add_argument("--workers", type=_positive_int, default=3)
+    chaos.add_argument("--workers", type=_bounded_int(1, 32), default=3)
     chaos.add_argument("--unsafe", action="store_true",
                        help="turn OFF the ledger's fencing and dedup")
     chaos.add_argument("--crash-after-effect", type=_probability,
@@ -164,19 +177,37 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--stall", type=_probability, default=0.0)
     run.add_argument("--seed", type=int, default=None)
     run.add_argument("--crash-at", type=_crash_at, default=None)
+    run.add_argument("--parent-pid", type=int, default=None)
     return parser
 
 
 # ----- helpers that talk to a running system -------------------------------
 
 def _cluster(data_dir: str) -> Dict[str, Any]:
-    from phoenix import supervisor  # pylint: disable=import-outside-toplevel
+    # pylint: disable=import-outside-toplevel
+    from phoenix import procutil
+    from phoenix import supervisor
+    not_running = CliError(
+        f"no running PHOENIX found in {data_dir!r}. Start one with: "
+        "python3 -m phoenix up", EXIT_NOT_RUNNING)
     try:
-        return supervisor.read_cluster(data_dir)
+        cluster = supervisor.read_cluster(data_dir)
     except FileNotFoundError as err:
-        raise CliError(
-            f"no running PHOENIX found in {data_dir!r}. Start one with: "
-            "python3 -m phoenix up", EXIT_NOT_RUNNING) from err
+        raise not_running from err
+    except (OSError, ValueError) as err:
+        raise CliError(f"{data_dir}/cluster.json is unreadable ({err}); "
+                       "restart the system with: python3 -m phoenix up",
+                       EXIT_NOT_RUNNING) from err
+    keys = ("supervisor_pid", "coordinator_url", "ledger_url", "pids")
+    if not isinstance(cluster, dict) or any(k not in cluster for k in keys):
+        raise CliError(f"{data_dir}/cluster.json is incomplete; restart "
+                       "the system with: python3 -m phoenix up",
+                       EXIT_NOT_RUNNING)
+    # A supervisor killed with -9 leaves cluster.json behind. Its pids may
+    # now belong to unrelated programs, so never act on them.
+    if not procutil.pid_alive(int(cluster["supervisor_pid"])):
+        raise not_running
+    return cluster
 
 
 def _get(url: str) -> Any:
@@ -191,13 +222,22 @@ def _get(url: str) -> Any:
     return body
 
 
+# A workflow file bigger than this is a mistake; refuse before reading it.
+MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
 def _load_workflows(path: str, count: int) -> List[Dict[str, Any]]:
+    from phoenix import httpkit  # pylint: disable=import-outside-toplevel
     try:
+        if os.path.getsize(path) > MAX_FILE_BYTES:
+            raise CliError(f"{path} is over {MAX_FILE_BYTES // 2**20} MB")
         with open(path, encoding="utf-8") as fh:
-            loaded = json.load(fh)
+            loaded = httpkit.parse_json(fh.read())
     except FileNotFoundError as err:
         raise CliError(f"file not found: {path}") from err
-    except (json.JSONDecodeError, UnicodeDecodeError) as err:
+    except IsADirectoryError as err:
+        raise CliError(f"{path} is a folder, not a file") from err
+    except (ValueError, UnicodeDecodeError) as err:
         raise CliError(f"{path} is not valid JSON: {err}") from err
     items = loaded if isinstance(loaded, list) else [loaded]
     if count == 1:
@@ -218,6 +258,14 @@ def _submit_all(coordinator_url: str,
     from phoenix import httpkit  # pylint: disable=import-outside-toplevel
     failures = 0
     for item in items:
+        size = len(json.dumps(item).encode())
+        if size > httpkit.MAX_BODY_BYTES:
+            # Checked here because the server closes the connection on a
+            # body this big, which would look like an outage.
+            failures += 1
+            print(f"rejected: workflow is {size} bytes, limit is "
+                  f"{httpkit.MAX_BODY_BYTES}")
+            continue
         try:
             status, body = httpkit.call("POST", coordinator_url + "/workflows",
                                         item, timeout=5.0)
@@ -237,8 +285,9 @@ def _submit_all(coordinator_url: str,
 def _audit(cluster: Dict[str, Any]) -> bool:
     from phoenix import audit  # pylint: disable=import-outside-toplevel
     state = _get(cluster["coordinator_url"] + "/state")
+    export = _get(cluster["coordinator_url"] + "/export")
     ledger_audit = _get(cluster["ledger_url"] + "/audit")
-    results = audit.check(state, ledger_audit)
+    results = audit.check(state, ledger_audit, export)
     attempts = ledger_audit["attempts"]
     print(f"ledger attempts: {attempts['applied']} applied, "
           f"{attempts['deduped']} deduped, {attempts['stale']} stale "
@@ -281,10 +330,13 @@ def cmd_up(args: argparse.Namespace) -> int:
     if args.fresh:
         supervisor.reset_data_dir(args.data_dir)
     system = supervisor.Supervisor(_options(args))
-    system.start()
-    log.say("supervisor", f"up. dashboard: {system.coordinator_url}/  "
-            "(Ctrl-C to stop)")
-    system.run_forever()
+    try:
+        system.start()
+        log.say("supervisor", f"up. dashboard: {system.coordinator_url}/  "
+                "(Ctrl-C to stop)")
+        system.run_forever()
+    finally:
+        system.stop()
     return 0
 
 
@@ -370,6 +422,8 @@ def cmd_kill(args: argparse.Namespace) -> int:
     target = args.target
     if target == "worker":
         workers = sorted(name for name in pids if name.startswith("worker-"))
+        if not workers:
+            raise CliError("this system has no workers")
         target = random.choice(workers)
     if target not in pids:
         raise CliError(f"unknown target {args.target!r}; choose from: "
@@ -403,8 +457,12 @@ def cmd_chaos(args: argparse.Namespace) -> int:
         stall=args.stall, verbose=args.verbose))
     print(chaos.format_report(report))
     if not report["passed"]:
-        print(f"repeat these faults with: python3 -m phoenix chaos --seed "
-              f"{seed} --duration {args.duration:g}"
+        print("repeat these faults with: python3 -m phoenix chaos "
+              f"--seed {seed} --duration {args.duration:g} "
+              f"--kill-every {args.kill_every:g} --rate {args.rate:g} "
+              f"--workers {args.workers} "
+              f"--crash-after-effect {args.crash_after_effect:g} "
+              f"--stall {args.stall:g}"
               + (" --unsafe" if args.unsafe else ""))
     return 0 if report["passed"] else EXIT_INVARIANT_FAILED
 
@@ -414,12 +472,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Imported here so `--help` and `--version` stay fast and so each
     # process only loads what it needs.
     # pylint: disable=import-outside-toplevel
+    from phoenix import httpkit
+    from phoenix import procutil
+    if args.parent_pid is not None:
+        procutil.exit_when_parent_dies(args.parent_pid)
+    token = os.environ.get(httpkit.TOKEN_ENV) or None
     if args.role == "coordinator":
         from phoenix import coordinator
-        coordinator.serve(args.port, args.db, _dashboard_html())
+        coordinator.serve(args.port, args.db, _dashboard_html(), token=token)
     elif args.role == "ledger":
         from phoenix import ledger_server
-        ledger_server.serve(args.port, args.db, safe=not args.unsafe)
+        ledger_server.serve(args.port, args.db, safe=not args.unsafe,
+                            token=token)
     else:
         from phoenix import worker
         crash_at = (worker.parse_crash_at(args.crash_at)
@@ -428,7 +492,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                                crash_at)
         try:
             worker.Worker(args.name, args.coordinator, args.ledger,
-                          faults).run()
+                          faults, token=token).run()
         except KeyboardInterrupt:
             pass
     return 0
@@ -458,11 +522,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command is None:
         parser.print_help()
         return 0
+    from phoenix import httpkit  # pylint: disable=import-outside-toplevel
     try:
         return _COMMANDS[args.command](args)
     except CliError as err:
         sys.stderr.write(f"phoenix: {err}\n")
         return err.code
+    except httpkit.Unreachable as err:
+        sys.stderr.write(f"phoenix: lost contact with the system: {err}\n")
+        return EXIT_NOT_RUNNING
     except OSError as err:
         # Includes the supervisor's StartupError and "port in use".
         sys.stderr.write(f"phoenix: {err}\n")

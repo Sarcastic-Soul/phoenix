@@ -123,6 +123,33 @@ class CompleteTest(StoreTestCase):
             self.store.complete("nope", 0, 1, None, now=0.0), store_lib.STALE)
 
 
+    def test_repeated_completion_records_one_step_done_event(self) -> None:
+        self.submit()
+        task = self.store.claim("w1", LEASE, now=0.0)
+        for moment in (1.0, 2.0, 3.0):
+            self.store.complete("wf-1", 0, task["fence"], 1, now=moment)
+        totals = self.store.snapshot()["event_totals"]
+        self.assertEqual(totals["step_done"], 1)
+        nxt = self.store.claim("w1", LEASE, now=4.0)
+        self.assertEqual(nxt["idx"], 1)  # Moved on exactly one step.
+
+    def test_token_zero_never_completes_a_step(self) -> None:
+        self.submit()
+        self.assertEqual(self.store.complete("wf-1", 0, 0, 1, now=0.0),
+                         store_lib.STALE)
+
+
+class ExportTest(StoreTestCase):
+
+    def test_export_lists_inputs_and_finished_steps(self) -> None:
+        self.submit()
+        task = self.store.claim("w1", LEASE, now=0.0)
+        self.store.complete("wf-1", 0, task["fence"], 1, now=1.0)
+        self.assertEqual(self.store.export(), [{
+            "id": "wf-1", "status": store_lib.RUNNING, "input": {"n": 1},
+            "done_steps": [{"idx": 0, "name": "a"}]}])
+
+
 class HeartbeatTest(StoreTestCase):
 
     def test_heartbeat_keeps_lease_alive(self) -> None:
@@ -158,6 +185,27 @@ class FailTest(StoreTestCase):
                             now=float(attempt))
         self.assertEqual(self.store.counts()[store_lib.FAILED], 1)
         self.assertIsNone(self.store.claim("w1", LEASE, now=100.0))
+
+
+    def test_failure_with_wrong_token_is_stale_and_not_counted(self) -> None:
+        self.submit()
+        task = self.store.claim("w1", LEASE, now=0.0)
+        for fence in (0, task["fence"] + 1):
+            self.assertEqual(
+                self.store.fail("wf-1", 0, fence, "forged", 0.0, now=1.0),
+                store_lib.STALE)
+        # The real lease is untouched: nobody else can claim the step.
+        self.assertIsNone(self.store.claim("w2", LEASE, now=2.0))
+
+    def test_repeated_failure_report_counts_once(self) -> None:
+        self.submit()
+        task = self.store.claim("w1", LEASE, now=0.0)
+        for _ in range(store_lib.MAX_HANDLER_FAILURES + 1):
+            self.store.fail("wf-1", 0, task["fence"], "boom", 0.0, now=1.0)
+        # Only the first report counted, so the workflow is not FAILED.
+        self.assertEqual(self.store.counts()[store_lib.FAILED], 0)
+        self.assertEqual(
+            self.store.snapshot()["event_totals"]["step_error"], 1)
 
 
 class RecoverTest(StoreTestCase):
