@@ -414,7 +414,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             f"{s['name']}:{s['status'].lower()}(try {s['attempts']})"
             for s in workflow["steps"])
         print(f"  {workflow['id']:<20} {workflow['status']:<9} {steps}")
-    print(f"dashboard: {cluster['dashboard_url']}")
+    print(f"dashboard: {cluster.get('dashboard_url', '?')}")
     return 0
 
 
@@ -435,7 +435,10 @@ def cmd_kill(args: argparse.Namespace) -> int:
     hard = getattr(signal, "SIGKILL", signal.SIGTERM)
     try:
         os.kill(pids[target], hard)
-    except (ProcessLookupError, PermissionError, OSError) as err:
+    except ProcessLookupError as err:
+        raise CliError(f"{target} is already down; the supervisor is "
+                       "restarting it. Try again in a second.") from err
+    except OSError as err:
         raise CliError(f"could not kill {target} (pid {pids[target]}): "
                        f"{err}") from err
     print(f"killed {target} (pid {pids[target]}); the supervisor will "
@@ -474,8 +477,21 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Imported here so `--help` and `--version` stay fast and so each
     # process only loads what it needs.
     # pylint: disable=import-outside-toplevel
+    import sqlite3
     from phoenix import httpkit
     from phoenix import procutil
+    try:
+        return _run_role(args, httpkit, procutil)
+    except sqlite3.Error as err:
+        # E.g. a damaged database file: one clear line, not a traceback.
+        db = getattr(args, "db", None) or "the database"
+        sys.stderr.write(f"phoenix {args.role}: cannot use {db}: {err}\n")
+        return EXIT_ERROR
+
+
+def _run_role(args: argparse.Namespace, httpkit: Any, procutil: Any) -> int:
+    """The body of cmd_run, for one role."""
+    # pylint: disable=import-outside-toplevel
     if args.parent_pid is not None:
         procutil.exit_when_parent_dies(args.parent_pid)
     token = os.environ.get(httpkit.TOKEN_ENV) or None
