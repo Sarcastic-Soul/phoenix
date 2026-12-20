@@ -69,8 +69,7 @@ class ChaosReportTest(unittest.TestCase):
     """The verifier's own checks, on canned replies (no processes)."""
 
     def _report(self, accepted: int, rejected: List[str]) -> Dict[str, Any]:
-        # pylint: disable-next=protected-access
-        submitter = chaos._Submitter("http://coordinator")
+        submitter = chaos.Submitter("http://coordinator")
         submitter.accepted, submitter.rejected = accepted, rejected
         with mock.patch.object(chaos, "_fetch",
                                lambda _system, url: _healthy_replies(url)):
@@ -98,8 +97,7 @@ class ChaosReportTest(unittest.TestCase):
         self.assertEqual(self._failed(report), ["no submission rejected"])
 
     def test_run_that_never_settled_fails(self) -> None:
-        # pylint: disable-next=protected-access
-        submitter = chaos._Submitter("http://coordinator")
+        submitter = chaos.Submitter("http://coordinator")
         submitter.accepted = 1
         with mock.patch.object(chaos, "_fetch",
                                lambda _system, url: _healthy_replies(url)):

@@ -26,6 +26,9 @@ from typing import Any, Dict, List, Optional
 import phoenix
 
 DEFAULT_DATA_DIR = ".phoenix-data"
+# `demo` sends its transfers over this many seconds, so a judge has time
+# to kill a process while work is in flight.
+DEMO_SPREAD_SECONDS = 20.0
 EXIT_ERROR = 1
 EXIT_INVARIANT_FAILED = 3
 EXIT_NOT_RUNNING = 4
@@ -118,7 +121,12 @@ def build_parser() -> argparse.ArgumentParser:
     demo = commands.add_parser("demo", help="run a full demo and audit it")
     add_system_options(demo)
     demo.add_argument("--workflows", type=_bounded_int(1, 10_000),
-                      default=20)
+                      default=40)
+    demo.add_argument("--over", type=_bounded_float(-1, 3600), default=None,
+                      metavar="SECONDS",
+                      help="spread the transfers over this long, so there "
+                           f"is time to kill things (default "
+                           f"{DEMO_SPREAD_SECONDS:g}; 0 with --exit)")
     demo.add_argument("--exit", action="store_true",
                       help="stop after the audit instead of staying up")
 
@@ -284,12 +292,13 @@ def _submit_all(coordinator_url: str,
     return failures
 
 
-def _audit(cluster: Dict[str, Any]) -> bool:
+def _audit(cluster: Dict[str, Any],
+           expected_workflows: Optional[int] = None) -> bool:
     from phoenix import audit  # pylint: disable=import-outside-toplevel
     state = _get(cluster["coordinator_url"] + "/state")
     export = _get(cluster["coordinator_url"] + "/export")
     ledger_audit = _get(cluster["ledger_url"] + "/audit")
-    results = audit.check(state, ledger_audit, export)
+    results = audit.check(state, ledger_audit, export, expected_workflows)
     attempts = ledger_audit["attempts"]
     print(f"ledger attempts: {attempts['applied']} applied, "
           f"{attempts['deduped']} deduped, {attempts['stale']} stale "
@@ -353,12 +362,13 @@ def cmd_demo(args: argparse.Namespace) -> int:
         log.say("supervisor", f"dashboard: {system.coordinator_url}/")
         from phoenix import workflows  # pylint: disable=import-outside-toplevel
         transfers = workflows.sample_transfers(args.workflows, args.seed)
-        _submit_all(system.coordinator_url, transfers)
-        log.say("supervisor", f"submitted {len(transfers)} transfers. Try "
-                "in another terminal: python3 -m phoenix kill coordinator")
+        spread = args.over
+        if spread is None:
+            spread = 0.0 if args.exit else DEMO_SPREAD_SECONDS
+        accepted = _feed(system, transfers, max(spread, 0.0), args.data_dir)
         cluster = supervisor.read_cluster(args.data_dir)
         _wait_until_finished(system, cluster)
-        passed = _audit(supervisor.read_cluster(args.data_dir))
+        passed = _audit(supervisor.read_cluster(args.data_dir), accepted)
         if args.exit:
             return 0 if passed else EXIT_INVARIANT_FAILED
         log.say("supervisor", "still running; Ctrl-C to stop")
@@ -366,6 +376,55 @@ def cmd_demo(args: argparse.Namespace) -> int:
         return 0 if passed else EXIT_INVARIANT_FAILED
     finally:
         system.stop()
+
+
+def _kill_hint(data_dir: str) -> str:
+    """The command a judge should type in a second terminal."""
+    data = "" if data_dir == DEFAULT_DATA_DIR else f" --data-dir {data_dir}"
+    return f"python3 -m phoenix{data} kill coordinator"
+
+
+def _feed(system: Any, transfers: List[Dict[str, Any]], spread: float,
+          data_dir: str) -> int:
+    """Submits transfers evenly over `spread` seconds; returns how many
+    were accepted.
+
+    Keeps supervising while it waits, and queues submissions while the
+    coordinator is down, so killing anything mid-demo is fine.
+    """
+    # pylint: disable=import-outside-toplevel
+    from phoenix import chaos
+    from phoenix import log
+    submitter = chaos.Submitter(system.coordinator_url)
+    if spread > 0:
+        log.say("demo", f"sending {len(transfers)} transfers over "
+                f"{spread:g}s. While they flow, try in another terminal:")
+        log.say("demo", f"    {_kill_hint(data_dir)}"
+                "      (or: kill ledger, kill worker)")
+    start = time.monotonic()
+    sent = 0
+    last_report = start
+    while sent < len(transfers) or submitter.pending:
+        elapsed = time.monotonic() - start
+        due = (len(transfers) if spread <= 0 else
+               min(len(transfers), int(elapsed / spread * len(transfers)) + 1))
+        if due > sent:
+            submitter.add(transfers[sent:due])
+            sent = due
+        submitter.flush()
+        system.watch_once()
+        if time.monotonic() - last_report >= 2.0:
+            log.say("progress", f"{submitter.accepted}/{len(transfers)} "
+                    "transfers sent"
+                    + (f", {len(submitter.pending)} waiting for the "
+                       "coordinator" if submitter.pending else ""))
+            last_report = time.monotonic()
+        time.sleep(0.05)
+    for problem in submitter.rejected:
+        log.say("demo", f"rejected: {problem}")
+    log.say("demo", f"all {submitter.accepted} transfers sent; waiting for "
+            "them to finish")
+    return submitter.accepted
 
 
 def _wait_until_finished(system: Any, cluster: Dict[str, Any],

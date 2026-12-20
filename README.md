@@ -15,10 +15,12 @@ git clone https://github.com/Sarcastic-Soul/phoenix && cd phoenix
 python3 -m phoenix demo                # Windows: py -m phoenix demo
 ```
 
-`demo` starts the whole system (ledger, coordinator, 3 workers, each its own OS process), sends it 20 money transfers, waits for them to finish and audits the result. Then it stays up so you can poke at it:
+`demo` starts the whole system (ledger, coordinator, 3 workers, each its own OS process) and sends it 40 money transfers spread over 20 seconds. While they flow:
 
 - Open the **dashboard** link it prints. Every transfer, step, fencing token and retry is shown live.
-- In a second terminal, run `python3 -m phoenix kill coordinator`. The dashboard shows the coordinator going down and coming back, and the work carries on.
+- In a second terminal, run `python3 -m phoenix kill coordinator` (or `kill ledger`, `kill worker`). The coordinator restarts, logs how many leases were in flight, and the work carries on.
+
+When the last transfer finishes, `demo` audits the result and stays up for more poking (Ctrl-C to stop).
 
 Then let the chaos verifier do it for real:
 

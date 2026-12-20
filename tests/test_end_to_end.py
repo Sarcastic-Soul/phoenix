@@ -22,6 +22,14 @@ class EndToEndTest(unittest.TestCase):
         self.assertIn("PASS  every balance is right", result.stdout)
         self.assertIn("PASS  money conserved", result.stdout)
 
+    def test_paced_demo_accounts_for_every_transfer(self) -> None:
+        # The interactive demo spreads its transfers out so a judge can
+        # kill things mid-run; every one must still be accounted for.
+        result = _demo("--workflows", "6", "--over", "2", "--seed", "3")
+        self.assertEqual(result.returncode, 0, result.output)
+        self.assertIn("kill coordinator", result.output)
+        self.assertIn("PASS  every submission accounted for", result.stdout)
+
     def test_crashing_and_stalling_workers_still_pass(self) -> None:
         result = _demo("--workflows", "10", "--seed", "2",
                        "--crash-after-effect", "0.2", "--stall", "0.2")

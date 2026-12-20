@@ -92,7 +92,7 @@ def kill_schedule(seed: int, duration: float, kill_every: float,
         schedule.append((round(moment, 2), target))
 
 
-class _Submitter:
+class Submitter:
     """Submits workflows without ever blocking the chaos loop.
 
     While the coordinator is dead, submissions wait in a queue. Blocking
@@ -147,7 +147,7 @@ def run(config: Config) -> Dict[str, Any]:
         log.say("chaos", f"seed {config.seed}: {len(schedule)} kills planned "
                 f"over {config.duration:g}s, ledger "
                 f"{'UNSAFE' if config.unsafe else 'safe'}")
-        submitter = _Submitter(system.coordinator_url)
+        submitter = Submitter(system.coordinator_url)
         kills = _chaos_window(config, system, schedule, submitter)
         log.say("chaos", "window over; letting the system settle")
         settled_in = _settle(config, system, submitter)
@@ -163,7 +163,7 @@ def run(config: Config) -> Dict[str, Any]:
 
 def _chaos_window(config: Config, system: supervisor_lib.Supervisor,
                   schedule: List[Tuple[float, str]],
-                  submitter: _Submitter) -> Dict[str, int]:
+                  submitter: Submitter) -> Dict[str, int]:
     """Submits work and kills processes until the window closes."""
     kills: Dict[str, int] = {"worker": 0, "coordinator": 0, "ledger": 0}
     start = time.monotonic()
@@ -193,7 +193,7 @@ def _chaos_window(config: Config, system: supervisor_lib.Supervisor,
 
 
 def _settle(config: Config, system: supervisor_lib.Supervisor,
-            submitter: _Submitter) -> Optional[float]:
+            submitter: Submitter) -> Optional[float]:
     """Waits until every workflow has finished.
 
     Returns:
@@ -244,7 +244,7 @@ def _fetch(system: supervisor_lib.Supervisor, url: str,
 
 def _build_report(config: Config, system: supervisor_lib.Supervisor,
                   schedule: List[Tuple[float, str]], kills: Dict[str, int],
-                  submitter: _Submitter,
+                  submitter: Submitter,
                   settled_in: Optional[float]) -> Dict[str, Any]:
     state = _fetch(system, system.coordinator_url + "/state")
     export = _fetch(system, system.coordinator_url + "/export")
