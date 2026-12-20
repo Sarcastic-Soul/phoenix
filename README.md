@@ -8,6 +8,17 @@ PHOENIX is a small durable workflow engine you can `kill -9` at any moment, plus
 - **Language:** Python 3.10+, standard library only. Nothing to install, no Docker.
 - **Runs on:** Linux, macOS and Windows. CI runs every test on all three, on Python 3.10 and 3.13.
 
+![The PHOENIX dashboard during a demo run](docs/dashboard.png)
+
+*The live dashboard partway through `demo`, with crashes and freezes injected and one worker killed by hand: 13 leases taken over, one late report refused. The audit after this run passed all 7 checks.*
+
+**In short:**
+
+- **What it is.** A supervisor, a coordinator (SQLite), workers and a ledger that moves money, each its own OS process, plus a chaos verifier. Every step gets a lease, an idempotency key and a fencing token.
+- **What it shows.** Random `kill -9`s of any process, including the coordinator and the ledger, and the audit still passes: no transfer lost, no money moved twice.
+- **Why you can trust the audit.** Turn off either of the ledger's two guards and it fails, each on its own kind of fault (`--unsafe dedup`, `--unsafe fencing`).
+- **How to run it.** `python3 -m phoenix demo`. Nothing to install.
+
 ## Try it in two minutes
 
 ```sh
@@ -30,10 +41,10 @@ python3 -m phoenix chaos --duration 30 --seed 7
 
 ```
 chaos run, seed 7, 30s, ledger safe
-  kills: 17 (workers 14, coordinator 2, ledger 1); coordinator recoveries: 3
-  workflows: 90 submitted, settled in 26.2s
-  leases taken over: 37, stale completions rejected: 1
-  ledger: 270 applied, 20 duplicates caught, 7 zombie writes fenced off
+  kills: 15 (workers 12, coordinator 2, ledger 1); coordinator recoveries: 3
+  workflows: 90 submitted, settled in 19.6s
+  leases taken over: 39, stale completions rejected: 1
+  ledger: 270 applied, 21 duplicates caught, 7 zombie writes fenced off, 0 stale status writes fenced off
 
   PASS  every submission accounted for  90 workflows found, 90 were accepted
   PASS  all workflows completed         90/90 completed, 0 running, 0 failed
@@ -41,12 +52,13 @@ chaos run, seed 7, 30s, ledger safe
   PASS  effects match finished steps    270 finished steps, each with its effect
   PASS  every balance is right          10 accounts match their finished steps
   PASS  money conserved                 ledger total 10000, expected 10000
+  PASS  every status is current         90 finished workflows show their last step
   PASS  no submission rejected          none rejected
 
 PASS
 ```
 
-Seventeen `kill -9`s in 30 seconds, including the coordinator and the ledger. All 90 transfers finished, and every balance is exactly right. (Timings and counts vary a little from run to run, because real processes race; the kill schedule and the workload are fixed by the seed.)
+Fifteen `kill -9`s in 30 seconds, including the coordinator and the ledger. All 90 transfers finished, and every balance is exactly right. (Timings and counts vary a little from run to run, because real processes race; the kill schedule and the workload are fixed by the seed.)
 
 **A checker that never fails proves nothing**, so turn each safety off and watch it fail. The ledger has two guards, and each one is the only thing that stops one kind of fault:
 
