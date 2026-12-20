@@ -67,8 +67,9 @@ class ServersTestCase(unittest.TestCase):
         servers = [
             httpkit.JsonServer(0, coordinator.routes(), token=TOKEN,
                                protected=coordinator_lib.WORKER_ROUTES),
-            httpkit.JsonServer(0, ledger_server.routes(
-                self.ledger), token=TOKEN, protected=frozenset({"/apply"})),
+            httpkit.JsonServer(0, ledger_server.routes(self.ledger),
+                               token=TOKEN,
+                               protected=ledger_server.WORKER_ROUTES),
         ]
         for server in servers:
             self.addCleanup(server.server_close)
@@ -179,6 +180,25 @@ class BadInputTest(ServersTestCase):
                                             "fence": 0, "result": 1})
         self.assertEqual(status, 400)
         self.assertEqual(self.store.counts()[store_lib.RUNNING], 1)
+
+    def test_ledger_status_route_checks_its_input(self) -> None:
+        good = {"workflow_id": "wf", "idx": 0, "step": "debit", "fence": 1}
+        bad = [{**good, "workflow_id": ""}, {**good, "idx": -1},
+               {**good, "idx": True}, {**good, "fence": 0},
+               {**good, "step": "a\n"}, [good]]
+        for body in bad:
+            with self.subTest(body=body):
+                status, _ = self.post("/status", body,
+                                      base=self.ledger_url)
+                self.assertEqual(status, 400)
+        status, reply = self.post("/status", good, base=self.ledger_url)
+        self.assertEqual((status, reply["outcome"]), (200, "applied"))
+
+    def test_ledger_status_route_needs_the_token(self) -> None:
+        body = {"workflow_id": "wf", "idx": 0, "step": "debit", "fence": 1}
+        status, _ = self.post("/status", body, base=self.ledger_url,
+                              token=None)
+        self.assertEqual(status, 401)
 
     def test_ledger_refuses_out_of_range_fences(self) -> None:
         op = {"type": "credit", "account": "acct-01", "amount": 5}

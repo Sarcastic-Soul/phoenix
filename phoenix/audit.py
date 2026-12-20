@@ -13,6 +13,9 @@ bookkeeping:
 5. Every account balance equals what the finished steps say it should be,
    computed from the coordinator's copy of each workflow's input.
 6. Money is conserved: the total equals the starting total.
+7. Every finished workflow's public status names its last step. A status
+   that went backwards means a frozen worker overwrote newer data, which
+   only fencing can stop (dedup cannot: a status write has no key).
 
 Run the audit after work has finished. While steps are still in flight, an
 effect can exist for a step that is not yet marked done, and checks 4 and 5
@@ -50,6 +53,7 @@ def check(state: Dict[str, Any], ledger_audit: Dict[str, Any],
         _effects_match_steps(ledger_audit, export),
         _balances_match(ledger_audit, export),
         _money_conserved(ledger_audit),
+        _statuses_current(ledger_audit, export),
     ]
 
 
@@ -137,6 +141,25 @@ def _money_conserved(ledger_audit: Dict[str, Any]) -> Result:
                        ledger_audit["expected_total"])
     return Result("money conserved", total == expected,
                   f"ledger total {total}, expected {expected}")
+
+
+def _statuses_current(ledger_audit: Dict[str, Any],
+                      export: List[Dict[str, Any]]) -> Result:
+    statuses = ledger_audit["statuses"]
+    finished = [wf for wf in export
+                if wf["status"] == "COMPLETED" and wf["done_steps"]]
+    wrong = []
+    for workflow in finished:
+        last = max(step["idx"] for step in workflow["done_steps"])
+        if statuses.get(workflow["id"]) != last:
+            wrong.append(f"{workflow['id']} shows step "
+                         f"{statuses.get(workflow['id'])}, should be {last}")
+    if not wrong:
+        return Result("every status is current", True,
+                      f"{len(finished)} finished workflows show their "
+                      "last step")
+    return Result("every status is current", False,
+                  f"{len(wrong)} went backwards: {', '.join(wrong[:3])}")
 
 
 def format_table(results: List[Result]) -> str:

@@ -32,7 +32,7 @@ import contextlib
 import json
 import sqlite3
 import threading
-from typing import Any, Dict, Iterator, List, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 APPLIED = "applied"
 DEDUPED = "deduped"
@@ -63,6 +63,18 @@ CREATE TABLE IF NOT EXISTS notifications (
     idem_key TEXT NOT NULL,
     message  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS statuses (
+    workflow_id TEXT PRIMARY KEY,
+    idx         INTEGER NOT NULL,
+    step        TEXT NOT NULL,
+    fence       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS status_writes (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_id TEXT NOT NULL,
+    fence       INTEGER NOT NULL,
+    outcome     TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS attempts (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     idem_key TEXT NOT NULL,
@@ -79,14 +91,20 @@ class InvalidOperation(Exception):
 class Ledger:
     """Accounts, applied effects and the attempt log, in one SQLite file."""
 
-    def __init__(self, path: str, safe: bool = True) -> None:
+    def __init__(self, path: str, safe: bool = True,
+                 dedup: Optional[bool] = None,
+                 fencing: Optional[bool] = None) -> None:
         """Opens the ledger and seeds accounts on first use.
 
         Args:
             path: SQLite file path, or ":memory:".
-            safe: False turns off the fencing and duplicate checks.
+            safe: False turns off both checks (unless set one by one).
+            dedup: Turns the idempotency-key check on or off.
+            fencing: Turns the fencing-token checks on or off.
         """
-        self.safe = safe
+        self.dedup = safe if dedup is None else dedup
+        self.fencing = safe if fencing is None else fencing
+        self.safe = self.dedup and self.fencing
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(
             path, isolation_level=None, check_same_thread=False, timeout=10)
@@ -137,7 +155,7 @@ class Ledger:
         """
         _validate_op(op)
         with self._tx() as conn:
-            if self.safe:
+            if self.fencing:
                 row = conn.execute(
                     "SELECT max_fence FROM key_fences WHERE idem_key = ?",
                     (idem_key,)).fetchone()
@@ -149,6 +167,7 @@ class Ledger:
                     "VALUES (?, ?) ON CONFLICT(idem_key) DO UPDATE "
                     "SET max_fence = MAX(max_fence, excluded.max_fence)",
                     (idem_key, fence))
+            if self.dedup:
                 done = conn.execute(
                     "SELECT result FROM effects WHERE idem_key = ? LIMIT 1",
                     (idem_key,)).fetchone()
@@ -163,6 +182,40 @@ class Ledger:
                  json.dumps(result)))
             self._log_attempt(conn, idem_key, fence, APPLIED)
             return APPLIED, result
+
+    def set_status(self, workflow_id: str, fence: int, idx: int,
+                   step: str) -> str:
+        """Overwrites a workflow's public status: "step <idx> is done".
+
+        This is a plain overwrite with no idempotency key, like most PUT
+        APIs: writing the same status twice is harmless. What is not
+        harmless is a frozen worker writing an OLD status after newer
+        ones. Fencing tokens only go up, and each step is leased after the
+        previous one finished, so a later step always carries a bigger
+        token. With fencing on, a write with a token older than the one
+        that wrote the current status is refused.
+
+        Returns:
+            APPLIED, or STALE if fencing refused it.
+        """
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT fence FROM statuses WHERE workflow_id = ?",
+                (workflow_id,)).fetchone()
+            if self.fencing and row is not None and fence < row["fence"]:
+                outcome = STALE
+            else:
+                conn.execute(
+                    "INSERT INTO statuses (workflow_id, idx, step, fence) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT(workflow_id) DO UPDATE "
+                    "SET idx = excluded.idx, step = excluded.step, "
+                    "fence = excluded.fence",
+                    (workflow_id, idx, step, fence))
+                outcome = APPLIED
+            conn.execute(
+                "INSERT INTO status_writes (workflow_id, fence, outcome) "
+                "VALUES (?, ?, ?)", (workflow_id, fence, outcome))
+            return outcome
 
     @staticmethod
     def _log_attempt(conn: sqlite3.Connection, idem_key: str, fence: int,
@@ -197,10 +250,22 @@ class Ledger:
             keys = self._conn.execute(
                 "SELECT DISTINCT idem_key FROM effects ORDER BY idem_key"
             ).fetchall()
+            statuses = self._conn.execute(
+                "SELECT workflow_id, idx FROM statuses").fetchall()
+            status_outcomes = self._conn.execute(
+                "SELECT outcome, COUNT(*) AS n FROM status_writes "
+                "GROUP BY outcome").fetchall()
         attempt_counts = {APPLIED: 0, DEDUPED: 0, STALE: 0}
         attempt_counts.update({row["outcome"]: row["n"] for row in outcomes})
+        status_counts = {APPLIED: 0, STALE: 0}
+        status_counts.update(
+            {row["outcome"]: row["n"] for row in status_outcomes})
         return {
             "safe": self.safe,
+            "dedup": self.dedup,
+            "fencing": self.fencing,
+            "statuses": {row["workflow_id"]: row["idx"] for row in statuses},
+            "status_writes": status_counts,
             "total_balance": total,
             "expected_total": sum(DEFAULT_ACCOUNTS.values()),
             "applied_keys": applied_keys,

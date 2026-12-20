@@ -19,8 +19,9 @@ class LedgerTestCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.path = os.path.join(tmp.name, "ledger.db")
 
-    def open(self, safe: bool = True) -> ledger_lib.Ledger:
-        ledger = ledger_lib.Ledger(self.path, safe=safe)
+    def open(self, safe: bool = True,
+             **guards: bool) -> ledger_lib.Ledger:
+        ledger = ledger_lib.Ledger(self.path, safe=safe, **guards)
         self.addCleanup(ledger.close)
         return ledger
 
@@ -132,6 +133,70 @@ class ValidationTest(LedgerTestCase):
                 with self.assertRaises(ledger_lib.InvalidOperation):
                     ledger.apply("k", 1, op)
         self.assertEqual(ledger.audit()["attempts"][ledger_lib.APPLIED], 0)
+
+
+class GuardTest(LedgerTestCase):
+    """Each guard can be turned off alone, and does only its own job."""
+
+    def test_dedup_off_applies_a_same_token_retry_twice(self) -> None:
+        ledger = self.open(dedup=False)
+        ledger.apply("wf/0", 1, DEBIT)
+        outcome, _ = ledger.apply("wf/0", 1, DEBIT)
+        self.assertEqual(outcome, ledger_lib.APPLIED)
+        self.assertEqual(ledger.audit()["balances"]["acct-01"], 990)
+
+    def test_dedup_off_still_fences_old_tokens(self) -> None:
+        ledger = self.open(dedup=False)
+        ledger.apply("wf/0", 2, DEBIT)
+        outcome, _ = ledger.apply("wf/0", 1, DEBIT)
+        self.assertEqual(outcome, ledger_lib.STALE)
+
+    def test_fencing_off_lets_old_token_through_dedup(self) -> None:
+        # Dedup alone still stops the money moving twice...
+        ledger = self.open(fencing=False)
+        ledger.apply("wf/0", 2, DEBIT)
+        outcome, _ = ledger.apply("wf/0", 1, DEBIT)
+        self.assertEqual(outcome, ledger_lib.DEDUPED)
+        self.assertEqual(ledger.audit()["balances"]["acct-01"], 995)
+
+    def test_audit_reports_which_guards_are_on(self) -> None:
+        audit = self.open(fencing=False).audit()
+        self.assertEqual((audit["dedup"], audit["fencing"], audit["safe"]),
+                         (True, False, False))
+
+
+class StatusTest(LedgerTestCase):
+    """The status register: a plain overwrite that only fencing protects."""
+
+    def test_newer_status_overwrites_older(self) -> None:
+        ledger = self.open()
+        ledger.set_status("wf", 1, 0, "debit")
+        self.assertEqual(ledger.set_status("wf", 2, 1, "credit"),
+                         ledger_lib.APPLIED)
+        self.assertEqual(ledger.audit()["statuses"], {"wf": 1})
+
+    def test_same_status_twice_is_harmless(self) -> None:
+        ledger = self.open()
+        ledger.set_status("wf", 2, 1, "credit")
+        self.assertEqual(ledger.set_status("wf", 2, 1, "credit"),
+                         ledger_lib.APPLIED)
+        self.assertEqual(ledger.audit()["statuses"], {"wf": 1})
+
+    def test_fencing_refuses_a_late_old_status(self) -> None:
+        ledger = self.open()
+        ledger.set_status("wf", 2, 1, "credit")
+        self.assertEqual(ledger.set_status("wf", 1, 0, "debit"),
+                         ledger_lib.STALE)
+        audit = ledger.audit()
+        self.assertEqual(audit["statuses"], {"wf": 1})
+        self.assertEqual(audit["status_writes"][ledger_lib.STALE], 1)
+
+    def test_without_fencing_a_late_old_status_wins(self) -> None:
+        # Dedup cannot help here: the write has no idempotency key.
+        ledger = self.open(fencing=False)
+        ledger.set_status("wf", 2, 1, "credit")
+        ledger.set_status("wf", 1, 0, "debit")
+        self.assertEqual(ledger.audit()["statuses"], {"wf": 0})
 
 
 if __name__ == "__main__":

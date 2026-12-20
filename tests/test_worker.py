@@ -52,7 +52,7 @@ class LiveSystemTestCase(unittest.TestCase):
         for routes, protected in (
                 (coordinator.routes(), coordinator_lib.WORKER_ROUTES),
                 (ledger_server.routes(self.ledger),
-                 frozenset({"/apply"}))):
+                 ledger_server.WORKER_ROUTES)):
             server = httpkit.JsonServer(0, routes, token=TOKEN,
                                         protected=protected)
             threading.Thread(target=server.serve_forever,

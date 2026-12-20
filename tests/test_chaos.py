@@ -62,6 +62,8 @@ def _healthy_replies(url: str) -> Any:
             "balances": {"acct-00": 995, "acct-01": 1005},
             "starting_balances": {"acct-00": 1000, "acct-01": 1000},
             "total_balance": 2000, "expected_total": 2000,
+            "statuses": {"t1": 1},
+            "status_writes": {"applied": 2, "stale": 0},
             "attempts": {"applied": 2, "deduped": 0, "stale": 0}}
 
 

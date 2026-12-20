@@ -24,7 +24,8 @@ def _healthy() -> Dict[str, Any]:
               "applied_key_list": ["t1/0", "t1/1"],
               "balances": {"acct-00": 995, "acct-01": 1005},
               "starting_balances": dict(START),
-              "total_balance": 2000, "expected_total": 2000}
+              "total_balance": 2000, "expected_total": 2000,
+              "statuses": {"t1": 1}}
     return {"state": state, "ledger_audit": ledger, "export": export}
 
 
@@ -83,6 +84,19 @@ class AuditTest(unittest.TestCase):
         data = _healthy()
         data["ledger_audit"]["total_balance"] = 2005
         self.assertIn("money conserved", _failed(audit.check(**data)))
+
+    def test_status_that_went_backwards_fails(self) -> None:
+        # A frozen worker's late "step 0 done" overwrote "step 1 done".
+        data = _healthy()
+        data["ledger_audit"]["statuses"] = {"t1": 0}
+        self.assertEqual(_failed(audit.check(**data)),
+                         ["every status is current"])
+
+    def test_missing_status_fails(self) -> None:
+        data = _healthy()
+        data["ledger_audit"]["statuses"] = {}
+        self.assertEqual(_failed(audit.check(**data)),
+                         ["every status is current"])
 
     def test_checks_do_not_change_their_inputs(self) -> None:
         data = _healthy()

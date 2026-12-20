@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from phoenix import audit
 from phoenix import httpkit
+from phoenix import ledger_server
 from phoenix import log
 from phoenix import supervisor as supervisor_lib
 from phoenix import workflows
@@ -44,7 +45,8 @@ class Config:
         kill_every: Average seconds between kills.
         rate: Workflows submitted per second during the window.
         workers: Number of worker processes.
-        unsafe: Run the ledger without fencing and dedup.
+        unsafe: "" for a safe ledger, or the guard to turn off: "dedup",
+            "fencing" or "all".
         crash_after_effect: Per-step chance a worker dies after an effect.
         stall: Per-step chance a worker freezes past its lease.
         settle_timeout: Seconds allowed after the window for work to finish.
@@ -53,7 +55,7 @@ class Config:
 
     def __init__(self, data_dir: str, duration: float = 30.0, seed: int = 1,
                  kill_every: float = 2.0, rate: float = 3.0, workers: int = 3,
-                 unsafe: bool = False, crash_after_effect: float = 0.05,
+                 unsafe: str = "", crash_after_effect: float = 0.05,
                  stall: float = 0.05, settle_timeout: float = 90.0,
                  verbose: bool = False) -> None:
         self.data_dir = data_dir
@@ -146,11 +148,12 @@ def run(config: Config) -> Dict[str, Any]:
                                  config.kill_every, workers)
         log.say("chaos", f"seed {config.seed}: {len(schedule)} kills planned "
                 f"over {config.duration:g}s, ledger "
-                f"{'UNSAFE' if config.unsafe else 'safe'}")
+                f"{ledger_server.describe(config.unsafe)}")
         submitter = Submitter(system.coordinator_url)
         kills = _chaos_window(config, system, schedule, submitter)
         log.say("chaos", "window over; letting the system settle")
         settled_in = _settle(config, system, submitter)
+        system.wait_for_zombies()
         report = _build_report(config, system, schedule, kills, submitter,
                                settled_in)
     finally:
@@ -274,6 +277,7 @@ def _build_report(config: Config, system: supervisor_lib.Supervisor,
             "stale_completion_rejected", 0),
         "coordinator_recoveries": events.get("recovered", 0),
         "ledger_attempts": ledger_audit["attempts"],
+        "stale_status_writes_fenced": ledger_audit["status_writes"]["stale"],
         "invariants": [r._asdict() for r in results],
         "passed": all(r.ok for r in results) and settled_in is not None,
     }
@@ -289,7 +293,7 @@ def format_report(report: Dict[str, Any]) -> str:
     lines = [
         "",
         f"chaos run, seed {report['seed']}, {report['duration']:g}s, ledger "
-        f"{'UNSAFE' if report['unsafe'] else 'safe'}",
+        f"{ledger_server.describe(report['unsafe'])}",
         f"  kills: {sum(kills.values())} (workers {kills['worker']}, "
         f"coordinator {kills['coordinator']}, ledger {kills['ledger']}); "
         f"coordinator recoveries: {report['coordinator_recoveries']}",
@@ -297,7 +301,9 @@ def format_report(report: Dict[str, Any]) -> str:
         f"  leases taken over: {report['leases_taken_over']}, stale "
         f"completions rejected: {report['stale_completions_rejected']}",
         f"  ledger: {attempts['applied']} applied, {attempts['deduped']} "
-        f"duplicates caught, {attempts['stale']} zombie writes fenced off",
+        f"duplicates caught, {attempts['stale']} zombie writes fenced off, "
+        f"{report['stale_status_writes_fenced']} stale status writes fenced "
+        "off",
         "",
         audit.format_table([audit.Result(**r) for r in report["invariants"]]),
         "",

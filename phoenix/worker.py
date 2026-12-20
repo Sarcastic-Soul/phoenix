@@ -43,6 +43,8 @@ WORK_SECONDS = 0.15
 # safe: the lease expires and the step is redone, and the ledger dedups it.
 REPORT_DEADLINE_SECONDS = 30.0
 CRASH_EXIT_CODE = 137
+# A --stall-at freeze lasts this many leases.
+STALL_AT_LEASES = 4
 # A 5xx this many times in a row is reported, not retried further.
 MAX_SERVER_ERRORS = 3
 
@@ -56,14 +58,20 @@ class Faults:
         stall: Chance per step of freezing for longer than the lease.
         crash_at: Optional (step name, "before" or "after"): exit at that
             exact point on the step's first attempt.
+        stall_at: Optional step name: freeze on that step's first attempt,
+            before its effect, for STALL_AT_LEASES leases. Long enough for
+            another worker to take the step over and finish the workflow,
+            so the frozen one wakes up as a zombie every time.
     """
 
     def __init__(self, crash_after_effect: float = 0.0, stall: float = 0.0,
                  seed: Optional[int] = None,
-                 crash_at: Optional[Tuple[str, str]] = None) -> None:
+                 crash_at: Optional[Tuple[str, str]] = None,
+                 stall_at: Optional[str] = None) -> None:
         self.crash_after_effect = crash_after_effect
         self.stall = stall
         self.crash_at = crash_at
+        self.stall_at = stall_at
         self._random = random.Random(seed)
 
     def roll(self, chance: float) -> bool:
@@ -74,6 +82,14 @@ class Faults:
         """True if this task, at this moment, is the configured crash point."""
         return (self.crash_at == (task["step"], when)
                 and task.get("attempt") == 1)
+
+    def stall_for(self, task: Dict[str, Any], lease_seconds: float) -> float:
+        """How long to freeze before this task's effect (0 for not at all)."""
+        if self.stall_at == task["step"] and task.get("attempt") == 1:
+            return lease_seconds * STALL_AT_LEASES
+        if self.roll(self.stall):
+            return lease_seconds * 2
+        return 0.0
 
 
 def parse_crash_at(text: str) -> Tuple[str, str]:
@@ -198,11 +214,12 @@ class Worker:
 
         with _Heartbeat(beat, lease_seconds / 3) as heartbeat:
             time.sleep(WORK_SECONDS)
-            if self.faults.roll(self.faults.stall):
+            stall = self.faults.stall_for(task, lease_seconds)
+            if stall:
                 log.say(self.name, f"STALL injected on {label} "
-                        f"(token {task['fence']})")
+                        f"(token {task['fence']}) for {stall:g}s")
                 heartbeat.paused.set()
-                time.sleep(lease_seconds * 2)
+                time.sleep(stall)
                 heartbeat.paused.clear()
             if self.faults.crash_point(task, "before"):
                 log.say(self.name, f"CRASH at {label}, before its effect")
@@ -216,6 +233,8 @@ class Worker:
             if outcome == "stale":
                 log.say(self.name, f"fenced off by ledger on {label} "
                         f"(token {task['fence']} is old); dropping it")
+                return
+            if not self._publish_status(task, label):
                 return
             if (self.faults.crash_point(task, "after")
                     or self.faults.roll(self.faults.crash_after_effect)):
@@ -247,6 +266,30 @@ class Worker:
             message = reply.get("error") if isinstance(reply, dict) else reply
             return "error", f"ledger said {status}: {message}"
         return reply["outcome"], reply["result"]
+
+    def _publish_status(self, task: Dict[str, Any], label: str) -> bool:
+        """Sets the workflow's public status to "this step is done".
+
+        Returns:
+            True to go on and report the step; False to drop it (the
+            ledger refused the write as stale, or could not be reached).
+        """
+        body = {"workflow_id": task["workflow_id"], "idx": task["idx"],
+                "step": task["step"], "fence": task["fence"]}
+        answer = _retry(lambda: self._post(self.ledger_url, "/status", body),
+                        time.monotonic() + REPORT_DEADLINE_SECONDS, self._rng)
+        if answer is None:
+            return False
+        status, reply = answer
+        if status == 200 and reply.get("outcome") == "stale":
+            log.say(self.name, f"status write for {label} fenced off "
+                    f"(token {task['fence']} is old); dropping it")
+            return False
+        if status != 200:
+            log.say(self.name, f"ledger said {status} to the status of "
+                    f"{label}; leaving it for a retry")
+            return False
+        return True
 
     def _report(self, path: str, body: Dict[str, Any], label: str) -> None:
         answer = _retry(

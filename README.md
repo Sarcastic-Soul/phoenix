@@ -48,10 +48,11 @@ PASS
 
 Seventeen `kill -9`s in 30 seconds, including the coordinator and the ledger. All 90 transfers finished, and every balance is exactly right. (Timings and counts vary a little from run to run, because real processes race; the kill schedule and the workload are fixed by the seed.)
 
-**A checker that never fails proves nothing**, so turn the safety off and watch it fail:
+**A checker that never fails proves nothing**, so turn each safety off and watch it fail. The ledger has two guards, and each one is the only thing that stops one kind of fault:
 
 ```sh
-python3 -m phoenix demo --exit --workflows 5 --unsafe --crash-at debit:after
+# Dedup off. Every worker dies right after moving money, before reporting it.
+python3 -m phoenix demo --exit --workflows 5 --unsafe dedup --crash-at debit:after
 ```
 
 ```
@@ -61,7 +62,22 @@ python3 -m phoenix demo --exit --workflows 5 --unsafe --crash-at debit:after
 FAIL
 ```
 
-`--unsafe` turns off the ledger's dedup and fencing checks. `--crash-at debit:after` makes every worker die right after moving money but before reporting it. The step is redone, the money moves twice, and three separate checks catch it. The exit code is 3.
+The step is redone, the money moves twice, and three separate checks catch it.
+
+```sh
+# Fencing off. Every worker freezes on its debit, loses its lease, and wakes
+# up after a spare worker has finished the whole transfer.
+python3 -m phoenix demo --exit --workflows 3 --workers 4 --unsafe fencing --stall-at debit
+```
+
+```
+  FAIL  every status is current       3 went backwards: transfer-0001 shows step 0, should be 2, ...
+FAIL
+```
+
+Here dedup still keeps the money right, but each zombie also writes the transfer's public status ("step 0 done"), and that write is a plain overwrite with no key to dedup on. It lands on top of the newer "step 2 done". With fencing on, the same run passes and the log says `fenced off by ledger on transfer-0001/0 debit (token 1 is old)`.
+
+Each guard off is caught, and the exit code is 3. With no guard named, `--unsafe` turns both off.
 
 ## What it guarantees
 
@@ -72,7 +88,16 @@ Every step attempt carries two things to the ledger (the service with side effec
 1. **An idempotency key**, `"<workflow>/<step>"`. The ledger saves each key's result in the same transaction as the change itself. A repeat gets the saved result and changes nothing. This is what the "applied once" guarantee rests on.
 2. **A fencing token**, a number from a counter that only goes up, handed out with every lease. The ledger refuses a token older than one it has already seen for that key, and the coordinator refuses a completion that does not carry the step's current token. This stops a *zombie* (a worker that froze, lost its lease and woke up later) from acting after its replacement.
 
-To be precise about which one does the work: **dedup is what keeps the money right.** Fencing alone would not be enough, because a zombie that reaches the ledger *before* its replacement still gets through, and only dedup makes that harmless. For these transfers, which are safe to replay, dedup alone would be enough. Fencing is there for effects that are *not* safe to replay, and it makes zombies visible ("zombie writes fenced off" in the chaos report). Tests show both orders (`tests/test_worker.py`, `tests/test_ledger.py`).
+Each guard has its own job, and the tests show that neither can stand in for the other (`tests/test_crash_points.py` runs all four pairs of guard-off and fault):
+
+| | worker dies after the effect | worker freezes and wakes up late |
+|---|---|---|
+| both on | PASS | PASS |
+| dedup off | **FAIL**: money moves twice | PASS |
+| fencing off | PASS | **FAIL**: status goes backwards |
+
+- **Dedup keeps the money right.** Moving money is keyed, so a repeat is a no-op. Fencing cannot do this: a crashed worker's redo carries a *newer* token, so fencing waves it through.
+- **Fencing keeps overwrites in order.** After each step, the worker sets the transfer's public status, a plain overwrite like most `PUT` APIs. Writing it twice is harmless, so there is nothing to dedup; writing an *old* value late is not. Tokens only go up and each step is leased after the one before finished, so the ledger can refuse any status write older than the one it holds.
 
 ## How it works
 
@@ -111,26 +136,27 @@ After a run, all of these must hold. Two of them work out the right answer from 
 | effects match finished steps | a finished step with no effect, or an effect with no finished step |
 | every balance is right | each account vs. what the finished steps say it should hold |
 | money conserved | the ledger's total vs. the starting total |
+| every status is current | a finished transfer whose public status went backwards (a zombie overwrote it) |
 
 `python3 -m phoenix audit` runs them against a running system. `demo` and `chaos` run them at the end.
 
 ## Every failure window, tested
 
-A transfer has three steps (debit, credit, notify), and a worker can die on either side of each side effect. `tests/test_crash_points.py` kills every worker at each of those six points and checks that the audit passes. It also checks that the same crash with `--unsafe` fails. [DESIGN.md](DESIGN.md) walks through each window and what saves it.
+A transfer has three steps (debit, credit, notify), and a worker can die on either side of each side effect. `tests/test_crash_points.py` kills every worker at each of those six points and checks that the audit passes. It also runs the guard table above: each guard off, against each fault, must fail exactly the checks it should and no others. [DESIGN.md](DESIGN.md) walks through each window and what saves it.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `demo` | fresh system, 20 transfers, audit, stay up (`--exit` to stop after) |
+| `demo` | fresh system, 40 transfers over 20 s, audit, stay up (`--over S` to change the pace; `--exit` sends them at once and stops after) |
 | `up` | start the system and keep it running (`--fresh` to wipe old data) |
 | `submit FILE` | send workflows from JSON (see `examples/`; `--count N` for copies) |
 | `status` | progress and per-step attempts |
 | `kill TARGET` | `kill -9` one process: `coordinator`, `ledger`, `worker-N`, or `worker` |
 | `audit` | run the audit against the running system |
-| `chaos` | random kills plus a workload, then the audit (`--seed`, `--duration`, `--unsafe`) |
+| `chaos` | random kills plus a workload, then the audit (`--seed`, `--duration`, `--unsafe [dedup\|fencing\|all]`) |
 
-Fault flags for `demo`, `up` and `chaos`: `--crash-after-effect P`, `--stall P`, `--workers N`, `--seed N`; `demo` and `up` also take `--crash-at STEP:WHEN`.
+Fault flags for `demo`, `up` and `chaos`: `--crash-after-effect P`, `--stall P`, `--workers N`, `--seed N`, `--unsafe [GUARD]`; `demo` and `up` also take `--crash-at STEP:WHEN` and `--stall-at STEP`.
 
 Exit codes: `0` OK, `1` error, `2` bad usage, `3` an invariant failed, `4` no running system.
 
@@ -160,7 +186,7 @@ The tests were themselves tested by mutation: small bugs were planted one at a t
 - **Standard library only.** Judges run it on a fresh clone with no setup. SQLite, `http.server` and `subprocess` are enough.
 - **Real OS processes, real `kill -9`.** Threads that "pretend to crash" don't lose memory the way a killed process does. The supervisor uses `Popen.kill()` (SIGKILL, or TerminateProcess on Windows).
 - **SQLite as the source of truth.** WAL plus `BEGIN IMMEDIATE` gives atomic, durable changes with one file and no server. The coordinator keeps nothing important in memory.
-- **Dedup *and* fencing.** Dedup makes repeats harmless and carries the guarantee; fencing stops late writers, which matters for effects that are not safe to replay (see above).
+- **Dedup *and* fencing.** Dedup makes repeats harmless; fencing keeps overwrites in order. Each one alone fails a test the other passes (see the table above).
 - **Leases with heartbeats, not a fixed time limit per step.** A slow step that is still alive keeps its work, and a dead one loses it within one lease.
 - **Seeded chaos.** Random enough to find surprises, repeatable enough to debug them. A failed run prints the exact command to replay it.
 - **Safety rails around the demo.** Internal routes need a per-run random token, so another program on the machine can't forge completions or move money. Services listen on 127.0.0.1 only. A lock file stops two systems sharing a data folder. Child processes exit by themselves if the supervisor dies.
@@ -173,7 +199,7 @@ The tests were themselves tested by mutation: small bugs were planted one at a t
 - **One machine, one coordinator.** Durability comes from the disk, not from replication. Lose the disk and you lose the state.
 - **Power loss is not tested.** `synchronous=FULL` is set for it, but `kill -9` never loses the OS page cache, so the tests can't show it.
 - **Leases use wall-clock time.** A big clock jump could make leases expire early. That stays safe (the token checks still hold) but wastes work.
-- **The ledger can only fence against tokens it has seen.** If the zombie calls first, dedup covers it (see above).
+- **The ledger can only fence against tokens it has seen.** If the zombie calls first, its write is the newest one so far and is correct; the replacement's later write is then deduped (money) or wins (status).
 - **The token keeps out other local programs, not someone who can read your processes' environment.**
 
 ## Prior art

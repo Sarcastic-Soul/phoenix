@@ -90,6 +90,22 @@ def _bounded_int(low: int, high: int) -> Any:
     return parse
 
 
+def _step_name(text: str) -> str:
+    from phoenix import workflows  # pylint: disable=import-outside-toplevel
+    if text not in workflows.STEP_TYPES:
+        raise argparse.ArgumentTypeError(
+            f"unknown step; choose from {', '.join(workflows.STEP_TYPES)}")
+    return text
+
+
+def _add_unsafe(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument(
+        "--unsafe", nargs="?", const="all", default="",
+        choices=["dedup", "fencing", "all"], metavar="GUARD",
+        help="turn OFF a ledger guard to watch the audit catch it: dedup, "
+             "fencing, or all (the default when no GUARD is given)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Builds the argument parser for every command."""
     parser = argparse.ArgumentParser(
@@ -104,8 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add_system_options(sub: argparse.ArgumentParser) -> None:
         sub.add_argument("--workers", type=_bounded_int(1, 32), default=3)
-        sub.add_argument("--unsafe", action="store_true",
-                         help="turn OFF the ledger's fencing and dedup")
+        _add_unsafe(sub)
         sub.add_argument("--crash-after-effect", type=_probability,
                          default=0.0, metavar="P",
                          help="chance a worker dies right after an effect")
@@ -117,6 +132,10 @@ def build_parser() -> argparse.ArgumentParser:
                          metavar="STEP:WHEN",
                          help="every worker dies once at this point, e.g. "
                               "debit:after (WHEN is before or after)")
+        sub.add_argument("--stall-at", type=_step_name, default=None,
+                         metavar="STEP",
+                         help="every worker freezes once on this step, "
+                              "long enough to wake up as a zombie")
 
     demo = commands.add_parser("demo", help="run a full demo and audit it")
     add_system_options(demo)
@@ -162,8 +181,7 @@ def build_parser() -> argparse.ArgumentParser:
     chaos.add_argument("--rate", type=_bounded_float(0, 100), default=3.0,
                        help="workflows submitted per second")
     chaos.add_argument("--workers", type=_bounded_int(1, 32), default=3)
-    chaos.add_argument("--unsafe", action="store_true",
-                       help="turn OFF the ledger's fencing and dedup")
+    _add_unsafe(chaos)
     chaos.add_argument("--crash-after-effect", type=_probability,
                        default=0.05, metavar="P")
     chaos.add_argument("--stall", type=_probability, default=0.05,
@@ -177,7 +195,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("role", choices=["coordinator", "ledger", "worker"])
     run.add_argument("--port", type=int)
     run.add_argument("--db")
-    run.add_argument("--unsafe", action="store_true")
+    run.add_argument("--unsafe", default="",
+                     choices=["", "dedup", "fencing", "all"])
+    run.add_argument("--stall-at", type=_step_name, default=None)
     run.add_argument("--name")
     run.add_argument("--coordinator")
     run.add_argument("--ledger")
@@ -300,9 +320,13 @@ def _audit(cluster: Dict[str, Any],
     ledger_audit = _get(cluster["ledger_url"] + "/audit")
     results = audit.check(state, ledger_audit, export, expected_workflows)
     attempts = ledger_audit["attempts"]
-    print(f"ledger attempts: {attempts['applied']} applied, "
-          f"{attempts['deduped']} deduped, {attempts['stale']} stale "
-          f"(mode: {'safe' if ledger_audit['safe'] else 'UNSAFE'})")
+    unsafe = _unsafe_mode(ledger_audit)
+    from phoenix import ledger_server  # pylint: disable=import-outside-toplevel
+    print(f"ledger ({ledger_server.describe(unsafe)}): "
+          f"{attempts['applied']} applied, {attempts['deduped']} duplicates "
+          f"caught, {attempts['stale']} zombie writes fenced off, "
+          f"{ledger_audit['status_writes']['stale']} stale status writes "
+          "fenced off")
     totals = state["event_totals"]
     print(f"coordinator: {totals.get('lease_taken_over', 0)} leases taken "
           f"over, {totals.get('stale_completion_rejected', 0)} stale "
@@ -311,6 +335,16 @@ def _audit(cluster: Dict[str, Any],
     passed = all(result.ok for result in results)
     print("PASS" if passed else "FAIL")
     return passed
+
+
+def _unsafe_mode(ledger_audit: Dict[str, Any]) -> str:
+    """Which guards a ledger had off: "", "dedup", "fencing" or "all"."""
+    dedup, fencing = ledger_audit["dedup"], ledger_audit["fencing"]
+    if dedup and fencing:
+        return ""
+    if not dedup and not fencing:
+        return "all"
+    return "dedup" if not dedup else "fencing"
 
 
 # ----- commands -------------------------------------------------------------
@@ -331,7 +365,7 @@ def _options(args: argparse.Namespace) -> Any:
     return supervisor.Options(
         data_dir=args.data_dir, workers=args.workers, unsafe=args.unsafe,
         crash_after_effect=args.crash_after_effect, stall=args.stall,
-        seed=args.seed, crash_at=args.crash_at)
+        seed=args.seed, crash_at=args.crash_at, stall_at=args.stall_at)
 
 
 def cmd_up(args: argparse.Namespace) -> int:
@@ -368,6 +402,7 @@ def cmd_demo(args: argparse.Namespace) -> int:
         accepted = _feed(system, transfers, max(spread, 0.0), args.data_dir)
         cluster = supervisor.read_cluster(args.data_dir)
         _wait_until_finished(system, cluster)
+        system.wait_for_zombies()
         passed = _audit(supervisor.read_cluster(args.data_dir), accepted)
         if args.exit:
             return 0 if passed else EXIT_INVARIANT_FAILED
@@ -527,7 +562,7 @@ def cmd_chaos(args: argparse.Namespace) -> int:
               f"--workers {args.workers} "
               f"--crash-after-effect {args.crash_after_effect:g} "
               f"--stall {args.stall:g}"
-              + (" --unsafe" if args.unsafe else ""))
+              + (f" --unsafe {args.unsafe}" if args.unsafe else ""))
     return 0 if report["passed"] else EXIT_INVARIANT_FAILED
 
 
@@ -559,14 +594,14 @@ def _run_role(args: argparse.Namespace, httpkit: Any, procutil: Any) -> int:
         coordinator.serve(args.port, args.db, _dashboard_html(), token=token)
     elif args.role == "ledger":
         from phoenix import ledger_server
-        ledger_server.serve(args.port, args.db, safe=not args.unsafe,
+        ledger_server.serve(args.port, args.db, unsafe=args.unsafe,
                             token=token)
     else:
         from phoenix import worker
         crash_at = (worker.parse_crash_at(args.crash_at)
                     if args.crash_at else None)
         faults = worker.Faults(args.crash_after_effect, args.stall, args.seed,
-                               crash_at)
+                               crash_at, args.stall_at)
         try:
             worker.Worker(args.name, args.coordinator, args.ledger,
                           faults, token=token).run()

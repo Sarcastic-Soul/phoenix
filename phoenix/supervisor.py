@@ -61,7 +61,9 @@ class Options:
     Attributes:
         data_dir: Where databases and cluster.json live.
         workers: Number of worker processes.
-        unsafe: Start the ledger with fencing and dedup turned off.
+        unsafe: "" for a safe ledger, or which guard to turn off:
+            "dedup", "fencing" or "all".
+        stall_at: Step name every worker freezes on, once per step.
         crash_after_effect: Per-step chance a worker exits after the effect.
         stall: Per-step chance a worker freezes past its lease.
         seed: Seed for worker fault injection. Each worker, and each restart
@@ -70,10 +72,11 @@ class Options:
         crash_at: "STEP:before" or "STEP:after" crash point for workers.
     """
 
-    def __init__(self, data_dir: str, workers: int = 3, unsafe: bool = False,
+    def __init__(self, data_dir: str, workers: int = 3, unsafe: str = "",
                  crash_after_effect: float = 0.0, stall: float = 0.0,
                  seed: Optional[int] = None, quiet: bool = False,
-                 crash_at: Optional[str] = None) -> None:
+                 crash_at: Optional[str] = None,
+                 stall_at: Optional[str] = None) -> None:
         self.data_dir = data_dir
         self.workers = workers
         self.unsafe = unsafe
@@ -82,6 +85,7 @@ class Options:
         self.seed = seed
         self.quiet = quiet
         self.crash_at = crash_at
+        self.stall_at = stall_at
 
 
 def _check_data_dir(data_dir: str) -> None:
@@ -182,7 +186,7 @@ class Supervisor:
         if name == "ledger":
             cmd = base + ["ledger", "--port", str(self.ledger_port),
                           "--db", os.path.join(opts.data_dir, "ledger.db")]
-            return cmd + (["--unsafe"] if opts.unsafe else [])
+            return cmd + (["--unsafe", opts.unsafe] if opts.unsafe else [])
         if name == "coordinator":
             return base + ["coordinator", "--port", str(self.coordinator_port),
                            "--db", os.path.join(opts.data_dir,
@@ -195,6 +199,8 @@ class Supervisor:
                       "--stall", str(opts.stall)]
         if opts.crash_at:
             cmd += ["--crash-at", opts.crash_at]
+        if opts.stall_at:
+            cmd += ["--stall-at", opts.stall_at]
         if opts.seed is not None:
             # A different seed per restart too, so a restarted worker does
             # not replay the exact same faults forever.
@@ -364,6 +370,31 @@ class Supervisor:
                 self._restart_due[name] = now + MAX_RESTART_DELAY_SECONDS
         if due:
             self._write_cluster_file()
+
+    def wait_for_zombies(self) -> None:
+        """If workers may be frozen, waits until any freeze has ended.
+
+        A frozen worker wakes up after its step was finished by someone
+        else, and then tries to act. An audit taken before that moment
+        would miss whatever it does, so wait out the longest freeze.
+        """
+        # pylint: disable=import-outside-toplevel
+        from phoenix import coordinator
+        from phoenix import worker
+        opts = self.options
+        if opts.stall_at:
+            leases = worker.STALL_AT_LEASES
+        elif opts.stall > 0:
+            leases = 2
+        else:
+            return
+        wait = leases * coordinator.lease_from_env() + 1.0
+        log.say("supervisor", f"waiting {wait:g}s for frozen workers to "
+                "wake up and try their late writes")
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            self.watch_once()
+            time.sleep(0.1)
 
     def run_forever(self) -> None:
         """Watches children until interrupted (Ctrl-C)."""

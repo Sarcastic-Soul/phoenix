@@ -17,7 +17,7 @@ Entry for Code Olympics Winter 2026, Endurance lane. Deadline: 21 Dec 2026, 18:0
 1. Process control, SQLite store, happy path; CI on 3 OSes.
 2. Crash recovery: leases, heartbeats, recovery on restart, fencing tokens; crash-point tests.
 3. Ledger (side-effect service): fencing check, idempotency dedup, attempt log.
-4. Chaos verifier: seeded kills, invariant checks, `--unsafe` (fencing and dedup off) must FAIL.
+4. Chaos verifier: seeded kills, invariant checks, `--unsafe dedup|fencing|all` must FAIL, each guard on its own fault.
 5. Dashboard, README, DESIGN.md, demo video.
 
 Cut first if short on time: Docker, DAG branches, killing the ledger, dashboard animation, extra workflow types, the stall fault.
