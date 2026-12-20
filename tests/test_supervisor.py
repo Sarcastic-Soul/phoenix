@@ -4,6 +4,8 @@ The lock must hold even when several supervisors start at the same moment,
 so these tests use real processes started together.
 """
 
+import concurrent.futures
+import contextlib
 import os
 import subprocess
 import sys
@@ -11,7 +13,6 @@ import tempfile
 import time
 import unittest
 from typing import List
-from unittest import mock
 
 from phoenix import supervisor
 from tests import support
@@ -24,7 +25,7 @@ system = supervisor.Supervisor(supervisor.Options(sys.argv[1]))
 start_at = float(sys.argv[2])
 time.sleep(max(0.0, start_at - time.time()))
 try:
-    system._acquire_lock()
+    system.acquire_lock()
 except supervisor.StartupError:
     print("lost", flush=True)
 else:
@@ -46,10 +47,14 @@ def _race(data_dir: str, contenders: int = 4) -> List[str]:
 class LockTest(unittest.TestCase):
 
     def test_only_one_of_several_simultaneous_starts_wins(self) -> None:
-        for _ in range(3):
-            with tempfile.TemporaryDirectory() as data_dir:
-                self.assertEqual(_race(data_dir),
-                                 ["lost", "lost", "lost", "won"])
+        # Three separate races, in three folders, at the same time.
+        with contextlib.ExitStack() as stack:
+            dirs = [stack.enter_context(tempfile.TemporaryDirectory())
+                    for _ in range(3)]
+            with concurrent.futures.ThreadPoolExecutor(3) as pool:
+                outcomes = list(pool.map(_race, dirs))
+        for outcome in outcomes:
+            self.assertEqual(outcome, ["lost", "lost", "lost", "won"])
 
     def test_lock_left_by_a_dead_supervisor_is_taken_over_once(self) -> None:
         dead = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -99,63 +104,40 @@ class DataDirTest(unittest.TestCase):
             self.assertIn("is a file", str(caught.exception))
 
 
-class _DeadChild:
-    """Stands in for a Popen that has already exited."""
-
-    def __init__(self, code: int) -> None:
-        self.returncode = code
-        self.pid = 0
-
-    def poll(self) -> int:
-        return self.returncode
-
-
 class BackoffTest(unittest.TestCase):
-    """watch_once with fake children and a fake clock."""
+    """The restart delay after each death of one process."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.system = supervisor.Supervisor(
-            supervisor.Options(tmp.name, quiet=True))
-        self.now = 1000.0
-        self.exit_code = 1
-        clock = mock.patch.object(supervisor.time, "monotonic",
-                                  lambda: self.now)
-        clock.start()
-        self.addCleanup(clock.stop)
-        self.system._spawn = self._spawn  # type: ignore[assignment]
-        self.system._write_cluster_file = lambda: None  # type: ignore
-        self._spawn("coordinator")
+        self.backoff = supervisor.Backoff()
 
-    def _spawn(self, name: str) -> None:
-        self.system._children[name] = _DeadChild(self.exit_code)
-        self.system._started_at[name] = self.now
-
-    def _next_delay(self) -> float:
-        """Lets the dead child be noticed, then restarted; returns the wait."""
-        self.system.watch_once()
-        due = self.system._restart_due["coordinator"]
-        delay = due - self.now
-        self.now = due
-        self.system.watch_once()
-        self.assertNotIn("coordinator", self.system._restart_due)
-        return delay
+    def _delays(self, deaths: int, expected: bool = False,
+                uptime: float = 1.0) -> List[float]:
+        return [self.backoff.on_death("coordinator", expected, uptime)
+                for _ in range(deaths)]
 
     def test_crash_loop_backs_off_up_to_five_seconds(self) -> None:
-        delays = [self._next_delay() for _ in range(8)]
-        self.assertEqual(delays, [0.5, 0.5, 0.5, 1.0, 2.0, 4.0, 5.0, 5.0])
+        self.assertEqual(self._delays(8),
+                         [0.5, 0.5, 0.5, 1.0, 2.0, 4.0, 5.0, 5.0])
 
     def test_kills_do_not_slow_restarts(self) -> None:
-        self.exit_code = -9  # SIGKILL, as chaos and `phoenix kill` do.
-        delays = [self._next_delay() for _ in range(6)]
-        self.assertEqual(delays, [0.5] * 6)
+        self.assertEqual(self._delays(6, expected=True), [0.5] * 6)
 
     def test_a_long_healthy_run_resets_the_backoff(self) -> None:
-        for _ in range(6):
-            self._next_delay()
-        self.now += supervisor.HEALTHY_UPTIME_SECONDS
-        self.assertEqual(self._next_delay(), 0.5)
+        self._delays(6)
+        self.assertEqual(
+            self._delays(1, uptime=supervisor.HEALTHY_UPTIME_SECONDS), [0.5])
+
+    def test_processes_back_off_separately(self) -> None:
+        self._delays(6)
+        self.assertEqual(self.backoff.on_death("ledger", False, 1.0), 0.5)
+
+    def test_kills_and_injected_crashes_are_expected_exits(self) -> None:
+        for code in (-9, -15, 137, 15):
+            with self.subTest(code=code):
+                self.assertTrue(supervisor.is_expected_exit(code))
+        for code in (0, 1, 2):
+            with self.subTest(code=code):
+                self.assertFalse(supervisor.is_expected_exit(code))
 
 
 if __name__ == "__main__":

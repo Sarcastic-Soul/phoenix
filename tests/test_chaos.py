@@ -7,7 +7,6 @@ verifier that never fails proves nothing.
 
 import unittest
 from typing import Any, Dict, List, Optional
-from unittest import mock
 
 from phoenix import audit
 from phoenix import chaos
@@ -44,11 +43,6 @@ class KillScheduleTest(unittest.TestCase):
         self.assertEqual(chaos.kill_schedule(1, 0.1, 10.0, _WORKERS), [])
 
 
-class _FakeSystem:
-    coordinator_url = "http://coordinator"
-    ledger_url = "http://ledger"
-
-
 def _healthy_replies(url: str) -> Any:
     """What a settled system with one finished transfer answers."""
     if url.endswith("/state"):
@@ -77,20 +71,16 @@ class ChaosReportTest(unittest.TestCase):
         submitter = chaos.Submitter("http://coordinator")
         submitter.accepted, submitter.rejected = accepted, rejected
 
-        def replies(url: str) -> Any:
-            reply = _healthy_replies(url)
-            if url.endswith("/audit"):
-                reply.update(ledger_changes)
-            if settled_in is None and url.endswith("/state"):
-                reply["counts"]["RUNNING"] = 1
-            return reply
-
-        with mock.patch.object(chaos, "_fetch",
-                               lambda _system, url: replies(url)):
-            report = chaos._build_report(  # pylint: disable=protected-access
-                chaos.Config("unused"), _FakeSystem(), [],
-                {"worker": 1, "coordinator": 0, "ledger": 0}, submitter,
-                settled_in=settled_in)
+        snapshot = chaos.Snapshot(
+            state=_healthy_replies("/state"),
+            export=_healthy_replies("/export"),
+            ledger_audit={**_healthy_replies("/audit"), **ledger_changes})
+        if settled_in is None:
+            snapshot.state["counts"]["RUNNING"] = 1
+        report = chaos.build_report(
+            chaos.Config("unused"), snapshot, [],
+            {"worker": 1, "coordinator": 0, "ledger": 0}, submitter,
+            settled_in=settled_in)
         report["report_path"] = "unused"
         return report
 
@@ -139,15 +129,32 @@ class ChaosReportTest(unittest.TestCase):
         self.assertEqual(self._failed(report), ["no effect applied twice"])
 
 
-def _chaos(*extra_args: str) -> support.Run:
-    return support.run_phoenix("chaos", "--duration", "8", "--kill-every",
-                               "1", "--rate", "2", *extra_args, timeout=300)
-
-
 class ChaosRunTest(unittest.TestCase):
+    """Three real chaos runs, side by side, once, in setUpClass."""
+
+    runs: Dict[str, support.Run] = {}
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        window = ("--duration", "8", "--kill-every", "1", "--rate", "2")
+        cls.runs = support.run_parallel({
+            "safe": ("chaos", *window, "--seed", "4"),
+            # A high crash-after-effect rate makes duplicates certain in
+            # practice: 16 workflows are 48 steps, and at 30% "no crash
+            # at all" is about a 1-in-30-million event. Stalls are off:
+            # this run is about duplicates. The deterministic version of
+            # this check is in test_crash_points.
+            "unsafe": ("chaos", *window, "--seed", "4", "--unsafe",
+                       "--crash-after-effect", "0.3", "--stall", "0"),
+            # 20 transfers cannot finish in a quarter second.
+            "unsettled": ("chaos", "--seed", "4", "--duration", "2",
+                          "--rate", "10", "--stall", "0",
+                          "--crash-after-effect", "0",
+                          "--settle-timeout", "0.25"),
+        })
 
     def test_safe_run_passes(self) -> None:
-        result = _chaos("--seed", "4")
+        result = self.runs["safe"]
         self.assertEqual(result.returncode, 0, result.output)
         self.assertIn("PASS  no effect applied twice", result.stdout)
         report = result.chaos_report
@@ -160,12 +167,7 @@ class ChaosRunTest(unittest.TestCase):
         self.assertTrue(report["passed"])
 
     def test_unsafe_run_is_caught(self) -> None:
-        # A high crash-after-effect rate makes duplicates certain in
-        # practice: 16 workflows are 48 steps, and at 50% "no crash at
-        # all" is about a 1-in-280-trillion event. The deterministic
-        # version of this check is in test_crash_points.
-        result = _chaos("--seed", "4", "--unsafe",
-                        "--crash-after-effect", "0.5")
+        result = self.runs["unsafe"]
         self.assertEqual(result.returncode, support.EXIT_INVARIANT_FAILED,
                          result.output)
         self.assertIn("FAIL  no effect applied twice", result.stdout)
@@ -174,11 +176,7 @@ class ChaosRunTest(unittest.TestCase):
                              "must fail on the audit, not on a timeout")
 
     def test_run_out_of_settle_time_is_unsettled(self) -> None:
-        # 20 transfers cannot finish in a quarter second.
-        result = support.run_phoenix(
-            "chaos", "--seed", "4", "--duration", "2", "--rate", "10",
-            "--stall", "0", "--crash-after-effect", "0",
-            "--settle-timeout", "0.25", timeout=120)
+        result = self.runs["unsettled"]
         self.assertEqual(result.returncode, support.EXIT_UNSETTLED,
                          result.output)
         self.assertIn("UNSETTLED", result.stdout)

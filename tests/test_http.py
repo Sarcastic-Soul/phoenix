@@ -47,7 +47,7 @@ def _post_raw(url: str, body: bytes) -> Tuple[int, Any]:
 
 def _raw(url: str, request: bytes) -> bytes:
     """Sends raw bytes and returns the raw reply (for malformed requests)."""
-    host, port = url.rsplit(":", 1)
+    _, port = url.rsplit(":", 1)
     with socket.create_connection(("127.0.0.1", int(port)), timeout=5) as s:
         s.sendall(request)
         return s.recv(65536)

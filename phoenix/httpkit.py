@@ -114,6 +114,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
     timeout = SOCKET_TIMEOUT_SECONDS
 
     def do_GET(self) -> None:  # http.server API, pylint: disable=invalid-name
+        """Serves a static page or a GET route."""
         path = self.path.split("?", 1)[0]
         if path in self.server.static:
             content_type, body = self.server.static[path]
@@ -122,6 +123,7 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
         self._dispatch("GET", path, None)
 
     def do_POST(self) -> None:  # http.server API, pylint: disable=invalid-name
+        """Reads a JSON body and runs the POST route."""
         path = self.path.split("?", 1)[0]
         try:
             body = self._read_json_body()

@@ -69,6 +69,7 @@ class Coordinator:
         }
 
     def submit(self, body: Any) -> Tuple[int, Any]:
+        """POST /workflows: 201 if new, 200 if the same id was resent."""
         try:
             workflow_id, steps, data = workflows.validate(body)
             created = self.store.submit(workflow_id, steps, data, time.time())
@@ -80,17 +81,20 @@ class Coordinator:
                                            "created": created}
 
     def claim(self, body: Any) -> Tuple[int, Any]:
+        """POST /claim: leases the next runnable step, if there is one."""
         worker = _field(body, "worker", str)
         task = self.store.claim(worker, self.lease_seconds, time.time())
         return 200, {"task": task, "lease_seconds": self.lease_seconds}
 
     def heartbeat(self, body: Any) -> Tuple[int, Any]:
+        """POST /heartbeat: extends a lease; held=False means it is lost."""
         held = self.store.heartbeat(
             _field(body, "workflow_id", str), _field(body, "idx", int),
             _field(body, "fence", int, 1), self.lease_seconds, time.time())
         return 200, {"held": held}
 
     def complete(self, body: Any) -> Tuple[int, Any]:
+        """POST /complete: records a finished step, if the token is current."""
         if not isinstance(body, dict) or "result" not in body:
             raise httpkit.HttpError(400, "field 'result' is required")
         outcome = self.store.complete(
@@ -99,6 +103,7 @@ class Coordinator:
         return 200, {"outcome": outcome}
 
     def fail(self, body: Any) -> Tuple[int, Any]:
+        """POST /fail: schedules a retry, or fails the workflow for good."""
         error = body.get("error") if isinstance(body, dict) else None
         if not isinstance(error, str):
             raise httpkit.HttpError(400, "field 'error' must be str")

@@ -1,0 +1,22 @@
+# Lint settings. CI runs:
+#   pylint phoenix
+#   pylint tests --disable=missing-function-docstring,
+#                          missing-class-docstring,consider-using-with
+# (test names say what they check, and tests clean up with addCleanup).
+
+[FORMAT]
+max-line-length=80
+
+[DESIGN]
+# Settings objects (Options, Config) take one argument per CLI flag.
+max-args=12
+max-positional-arguments=12
+max-attributes=16
+
+[MESSAGES CONTROL]
+disable=
+    # Small value classes (Options, Config, fakes in tests) are fine.
+    too-few-public-methods,
+    # The store and the ledger open SQLite the same way on purpose: they
+    # are separate services and share no code.
+    duplicate-code,

@@ -88,7 +88,7 @@ Every step attempt carries two things to the ledger (the service with side effec
 1. **An idempotency key**, `"<workflow>/<step>"`. The ledger saves each key's result in the same transaction as the change itself. A repeat gets the saved result and changes nothing. This is what the "applied once" guarantee rests on.
 2. **A fencing token**, a number from a counter that only goes up, handed out with every lease. The ledger refuses a token older than one it has already seen for that key, and the coordinator refuses a completion that does not carry the step's current token. This stops a *zombie* (a worker that froze, lost its lease and woke up later) from acting after its replacement.
 
-Each guard has its own job, and the tests show that neither can stand in for the other (`tests/test_crash_points.py` runs all four pairs of guard-off and fault):
+Each guard has its own job, and the tests show that neither can stand in for the other (`tests/test_crash_points.py` runs all six cells):
 
 | | worker dies after the effect | worker freezes and wakes up late |
 |---|---|---|
@@ -172,12 +172,14 @@ Bad input gets a clear one-line error, never a stack trace. Try the files in `ex
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v      # 99 tests, about 95 seconds
+python3 -m unittest discover -s tests -v      # 118 tests, about a minute
 ```
+
+The real-process tests run side by side, since they mostly wait on leases. CI runs them on Linux, macOS and Windows with Python 3.10 and 3.13, and a separate job runs pylint (10/10, settings in `.pylintrc`).
 
 - **Unit:** store, ledger, workflow rules, the audit (each check is shown a broken system it must fail on), and the HTTP layer (bad input, framing, the token).
 - **In-process timing:** a slow step keeps its lease by heartbeat; a frozen zombie is fenced off by the ledger and drops its step.
-- **Real processes:** clean and faulty demos, the six-point crash matrix, chaos safe (must pass) and unsafe (must fail), and every CLI command against a live system. One test `kill -9`s the supervisor and checks that no child process survives it.
+- **Real processes:** clean, paced and faulty demos, the six-point crash matrix, the guard table, chaos safe (must pass), unsafe (must fail) and out of time (must read UNSETTLED), and every CLI command against a live system. One test `kill -9`s the supervisor and checks that no child process survives it.
 
 The tests were themselves tested by mutation: small bugs were planted one at a time (no heartbeats, no fence check, an audit check that always passes, and so on), to check that at least one test fails for each.
 

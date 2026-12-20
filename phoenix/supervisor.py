@@ -154,6 +154,52 @@ def _replace(src: str, dst: str) -> None:
     os.replace(src, dst)
 
 
+def restart_delay(quick_deaths: int) -> float:
+    """Seconds to wait before a restart, after this many quick deaths.
+
+    The first three restarts are quick; then each waits twice as long as
+    the one before, up to MAX_RESTART_DELAY_SECONDS.
+    """
+    return min(RESTART_DELAY_SECONDS * 2 ** max(0, quick_deaths - 3),
+               MAX_RESTART_DELAY_SECONDS)
+
+
+def is_expected_exit(code: int) -> bool:
+    """True for exits caused on purpose: kills and injected crashes.
+
+    137 is an injected crash, a negative code is a signal (POSIX), and 15
+    is what `phoenix kill` leaves on Windows (TerminateProcess with the
+    SIGTERM number). Only an unexplained early death suggests a crash loop.
+    """
+    return code < 0 or code in (137, 15)
+
+
+class Backoff:
+    """Decides how long each dead process waits before it is restarted.
+
+    A process that keeps dying soon after it starts waits longer each
+    time, so a crash loop does not spin the CPU. A process that died on
+    purpose, or after a long healthy run, is restarted quickly.
+    """
+
+    def __init__(self) -> None:
+        self._quick_deaths: Dict[str, int] = {}
+
+    def on_death(self, name: str, expected: bool, uptime: float) -> float:
+        """Records one death and returns the restart delay in seconds.
+
+        Args:
+            name: The process that died.
+            expected: True if it was killed on purpose.
+            uptime: Seconds it had been running.
+        """
+        if expected or uptime >= HEALTHY_UPTIME_SECONDS:
+            self._quick_deaths[name] = 0
+        else:
+            self._quick_deaths[name] = self._quick_deaths.get(name, 0) + 1
+        return restart_delay(self._quick_deaths[name])
+
+
 class Supervisor:
     """Owns the child processes of one PHOENIX system."""
 
@@ -169,7 +215,7 @@ class Supervisor:
         self._children: Dict[str, subprocess.Popen] = {}
         self._restarts: Dict[str, int] = {}
         self._started_at: Dict[str, float] = {}
-        self._quick_deaths: Dict[str, int] = {}
+        self._backoff = Backoff()
         self._restart_due: Dict[str, float] = {}
         self._lock = threading.Lock()
         self._stopping = threading.Event()
@@ -219,7 +265,7 @@ class Supervisor:
         If anything fails part-way, every process already started is
         stopped before the error is raised, so nothing is left behind.
         """
-        self._acquire_lock()  # On failure nothing was started or written.
+        self.acquire_lock()  # On failure nothing was started or written.
         try:
             for name in self.names():
                 self._spawn(name)
@@ -230,7 +276,7 @@ class Supervisor:
             self.stop()
             raise
 
-    def _acquire_lock(self) -> None:
+    def acquire_lock(self) -> None:
         """Takes supervisor.lock, or fails if a live supervisor holds it.
 
         The pid is written to a private file first and then moved into
@@ -257,6 +303,8 @@ class Supervisor:
     def _spawn(self, name: str) -> None:
         env = dict(os.environ, **{httpkit.TOKEN_ENV: self.token})
         with self._lock:
+            # Kept running on purpose; stop() reaps it.
+            # pylint: disable-next=consider-using-with
             self._children[name] = subprocess.Popen(
                 self._command(name), env=env,
                 stdout=subprocess.DEVNULL if self.options.quiet else None)
@@ -336,22 +384,11 @@ class Supervisor:
         for name, code in dead:
             if self._stopping.is_set():
                 return
-            uptime = now - self._started_at.get(name, now)
-            # Kills and injected crashes (exit 137, or a negative signal
-            # code) are expected. Only an unexplained early death suggests
-            # a crash loop.
-            # 15 is what `phoenix kill` leaves on Windows (TerminateProcess
-            # with the SIGTERM number).
             expected = (name in self._killed_on_purpose
-                        or code < 0 or code in (137, 15))
+                        or is_expected_exit(code))
             self._killed_on_purpose.discard(name)
-            if expected or uptime >= HEALTHY_UPTIME_SECONDS:
-                self._quick_deaths[name] = 0
-            else:
-                self._quick_deaths[name] = self._quick_deaths.get(name, 0) + 1
-            delay = min(RESTART_DELAY_SECONDS *
-                        2 ** max(0, self._quick_deaths[name] - 3),
-                        MAX_RESTART_DELAY_SECONDS)
+            delay = self._backoff.on_death(
+                name, expected, now - self._started_at.get(name, now))
             self._restart_due[name] = now + delay
             if not self.options.quiet:
                 log.say("supervisor", f"{name} died (exit {code}); "

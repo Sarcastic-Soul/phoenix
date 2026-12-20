@@ -22,3 +22,19 @@ jobs:
       # Standard library only: there is deliberately no install step.
       - name: Run tests
         run: python -m unittest discover -s tests -v
+
+  lint:
+    # pylint is only a check here: PHOENIX itself still needs nothing but
+    # the standard library. Pinned, so a new release cannot break CI.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install pylint==4.2.0
+      - name: Lint the package
+        run: pylint phoenix
+      - name: Lint the tests
+        run: pylint tests --disable=missing-function-docstring,missing-class-docstring,consider-using-with

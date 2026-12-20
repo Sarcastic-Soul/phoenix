@@ -61,13 +61,13 @@ class LiveSystemTestCase(unittest.TestCase):
             self.addCleanup(server.server_close)
             self.addCleanup(server.shutdown)
             urls.append(f"http://127.0.0.1:{server.server_address[1]}")
-        self.coordinator_url, self.ledger_url = urls
+        self.coordinator_url, self.ledger_url = urls[0], urls[1]
         self._workers: List[worker_lib.Worker] = []
         self.addCleanup(self._stop_workers)
         # Keep worker log lines out of the test output.
-        quiet = contextlib.redirect_stdout(io.StringIO())
-        quiet.__enter__()
-        self.addCleanup(quiet.__exit__, None, None, None)
+        stack = contextlib.ExitStack()
+        stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.addCleanup(stack.close)
 
     def start_worker(self, name: str, faults: worker_lib.Faults) -> None:
         worker = worker_lib.Worker(name, self.coordinator_url,
@@ -115,7 +115,7 @@ class RetryTest(unittest.TestCase):
             calls.append(1)
             return 500, {"error": "boom"}
 
-        answer = worker_lib._retry(  # pylint: disable=protected-access
+        answer = worker_lib.retry(
             always_500, time.monotonic() + 30, random.Random(1))
         self.assertEqual(answer[0], 500)
         self.assertEqual(len(calls), worker_lib.MAX_SERVER_ERRORS)
@@ -130,7 +130,7 @@ class RetryTest(unittest.TestCase):
             return answer
 
         self.assertEqual(
-            worker_lib._retry(  # pylint: disable=protected-access
+            worker_lib.retry(
                 flaky, time.monotonic() + 30, random.Random(1)),
             (200, {"ok": 1}))
 

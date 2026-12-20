@@ -21,7 +21,7 @@ import json
 import os
 import random
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from phoenix import audit
 from phoenix import httpkit
@@ -109,6 +109,7 @@ class Submitter:
         self.rejected: List[str] = []
 
     def add(self, items: List[Dict[str, Any]]) -> None:
+        """Queues workflows; flush() sends them."""
         self.pending.extend(items)
 
     def flush(self) -> None:
@@ -154,8 +155,12 @@ def run(config: Config) -> Dict[str, Any]:
         log.say("chaos", "window over; letting the system settle")
         settled_in = _settle(config, system, submitter)
         system.wait_for_zombies()
-        report = _build_report(config, system, schedule, kills, submitter,
-                               settled_in)
+        report = build_report(
+            config, Snapshot(
+                state=_fetch(system, system.coordinator_url + "/state"),
+                export=_fetch(system, system.coordinator_url + "/export"),
+                ledger_audit=_fetch(system, system.ledger_url + "/audit")),
+            schedule, kills, submitter, settled_in)
     finally:
         system.stop()
     with open(report_path, "w", encoding="utf-8") as fh:
@@ -245,13 +250,31 @@ def _fetch(system: supervisor_lib.Supervisor, url: str,
         time.sleep(0.2)
 
 
-def _build_report(config: Config, system: supervisor_lib.Supervisor,
-                  schedule: List[Tuple[float, str]], kills: Dict[str, int],
-                  submitter: Submitter,
-                  settled_in: Optional[float]) -> Dict[str, Any]:
-    state = _fetch(system, system.coordinator_url + "/state")
-    export = _fetch(system, system.coordinator_url + "/export")
-    ledger_audit = _fetch(system, system.ledger_url + "/audit")
+class Snapshot(NamedTuple):
+    """What the system answered at the end of a run."""
+    state: Dict[str, Any]
+    export: List[Dict[str, Any]]
+    ledger_audit: Dict[str, Any]
+
+
+def build_report(config: Config, snapshot: Snapshot,
+                 schedule: List[Tuple[float, str]], kills: Dict[str, int],
+                 submitter: Submitter,
+                 settled_in: Optional[float]) -> Dict[str, Any]:
+    """Judges a finished run and gathers everything worth reporting.
+
+    Args:
+        config: The run's settings.
+        snapshot: The coordinator's and ledger's final answers.
+        schedule: The planned kills, as (seconds, target).
+        kills: How many of each kind of process were killed.
+        submitter: The workload sender, for accepted and rejected counts.
+        settled_in: Seconds it took to settle, or None if it never did.
+
+    Returns:
+        The report, ready to be saved as JSON.
+    """
+    state, export, ledger_audit = snapshot
     results = audit.check(state, ledger_audit, export,
                           expected_workflows=submitter.accepted)
     # A workload the coordinator refused was never tested, so it fails

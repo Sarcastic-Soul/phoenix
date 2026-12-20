@@ -90,16 +90,24 @@ def validate(submission: Any) -> Tuple[str, List[str], Dict[str, Any]]:
     if unknown_fields:
         raise InvalidWorkflow(
             f"unknown fields: {', '.join(sorted(unknown_fields))}")
+    workflow_id = _check_id(submission.get("id"))
+    steps = _check_steps(submission.get("steps"))
+    data = _check_input(submission.get("input"), steps)
+    return workflow_id, steps, data
 
-    workflow_id = submission.get("id")
+
+def _check_id(workflow_id: Any) -> str:
+    """Returns the id, or a fresh one if none was given."""
     if workflow_id is None:
-        workflow_id = f"wf-{uuid.uuid4().hex[:12]}"
-    elif not isinstance(workflow_id, str) or not _ID_PATTERN.fullmatch(
+        return f"wf-{uuid.uuid4().hex[:12]}"
+    if not isinstance(workflow_id, str) or not _ID_PATTERN.fullmatch(
             workflow_id):
         raise InvalidWorkflow(
             "id must be 1-64 characters: letters, digits, '.', '_' or '-'")
+    return workflow_id
 
-    steps = submission.get("steps")
+
+def _check_steps(steps: Any) -> List[str]:
     if not isinstance(steps, list) or not steps:
         raise InvalidWorkflow("steps must be a non-empty list")
     if len(steps) > MAX_STEPS:
@@ -118,8 +126,11 @@ def validate(submission: Any) -> Tuple[str, List[str], Dict[str, Any]]:
         raise InvalidWorkflow("debit and credit must be used together")
     if "debit" in steps and steps.index("debit") > steps.index("credit"):
         raise InvalidWorkflow("debit must come before credit")
+    return steps
 
-    data = submission.get("input")
+
+def _check_input(data: Any, steps: List[str]) -> Dict[str, Any]:
+    """Checks that the input has exactly the fields the steps use."""
     if not isinstance(data, dict):
         raise InvalidWorkflow("input must be a JSON object")
     needed = {field for step in steps for field in STEP_TYPES[step][1]}
@@ -134,7 +145,7 @@ def validate(submission: Any) -> Tuple[str, List[str], Dict[str, Any]]:
         raise InvalidWorkflow(
             f"input has unknown fields: {', '.join(sorted(unknown)[:5])}")
     _check_input_values(data)
-    return workflow_id, steps, data
+    return data
 
 
 def _check_input_values(data: Dict[str, Any]) -> None:

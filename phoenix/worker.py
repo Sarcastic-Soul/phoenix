@@ -137,7 +137,7 @@ class _Heartbeat:
                 pass  # Coordinator down; keep trying until it returns.
 
 
-def _retry(action: Callable[[], Tuple[int, Any]], deadline: float,
+def retry(action: Callable[[], Tuple[int, Any]], deadline: float,
            rng: random.Random) -> Optional[Tuple[int, Any]]:
     """Calls `action` until it gets an answer or the deadline passes.
 
@@ -257,7 +257,7 @@ class Worker:
         body = {"key": workflows.idempotency_key(task["workflow_id"],
                                                  task["idx"]),
                 "fence": task["fence"], "op": op}
-        answer = _retry(lambda: self._post(self.ledger_url, "/apply", body),
+        answer = retry(lambda: self._post(self.ledger_url, "/apply", body),
                         time.monotonic() + REPORT_DEADLINE_SECONDS, self._rng)
         if answer is None:
             return None, None
@@ -276,7 +276,7 @@ class Worker:
         """
         body = {"workflow_id": task["workflow_id"], "idx": task["idx"],
                 "step": task["step"], "fence": task["fence"]}
-        answer = _retry(lambda: self._post(self.ledger_url, "/status", body),
+        answer = retry(lambda: self._post(self.ledger_url, "/status", body),
                         time.monotonic() + REPORT_DEADLINE_SECONDS, self._rng)
         if answer is None:
             return False
@@ -292,7 +292,7 @@ class Worker:
         return True
 
     def _report(self, path: str, body: Dict[str, Any], label: str) -> None:
-        answer = _retry(
+        answer = retry(
             lambda: self._post(self.coordinator_url, path, body),
             time.monotonic() + REPORT_DEADLINE_SECONDS, self._rng)
         if answer is None:

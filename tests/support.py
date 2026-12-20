@@ -1,11 +1,12 @@
 """Helpers shared by the tests that run PHOENIX as real processes."""
 
+import concurrent.futures
 import json
 import os
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXIT_INVARIANT_FAILED = 3
@@ -47,6 +48,28 @@ def run_phoenix(*args: str, timeout: float = 240) -> Run:
             with open(report_path, encoding="utf-8") as fh:
                 report = json.load(fh)
     return Run(result.returncode, result.stdout, result.stderr, report)
+
+
+def run_parallel(cases: Dict[str, Sequence[str]],
+                 runner: Optional[Callable[..., Run]] = None
+                 ) -> Dict[str, Run]:
+    """Runs one phoenix command per case, all at once.
+
+    Real-process tests spend most of their time waiting on leases and
+    restarts, not on the CPU, so running them side by side saves minutes.
+
+    Args:
+        cases: Name -> command-line arguments.
+        runner: Called with each case's arguments; run_phoenix by default.
+
+    Returns:
+        Name -> finished run.
+    """
+    runner = runner or run_phoenix
+    with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
+        futures = {name: pool.submit(runner, *args)
+                   for name, args in cases.items()}
+        return {name: future.result() for name, future in futures.items()}
 
 
 def has_traceback(text: str) -> bool:

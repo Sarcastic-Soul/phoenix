@@ -5,7 +5,7 @@ Entry for Code Olympics Winter 2026, Endurance lane. Deadline: 21 Dec 2026, 18:0
 ## Rules that must hold
 
 - **Python 3.10+, standard library only.** No pip packages, no Docker requirement. Judges run it from a fresh clone on macOS, Windows or Linux.
-- One start command: `python3 -m phoenix demo`. Tests: `python3 -m unittest discover -s tests -v`.
+- One start command: `python3 -m phoenix demo`. Tests: `python3 -m unittest discover -s tests -v`. Lint (CI): `pylint phoenix` and `pylint tests --disable=missing-function-docstring,missing-class-docstring,consider-using-with`.
 - Never claim "exactly once". The guarantee is at-least-once execution, effectively-once effects.
 - Bad input (malformed JSON, unknown steps, huge payloads) must give a clear error, never a stack trace.
 - Commit small and often: the contest wants the history to show the build.

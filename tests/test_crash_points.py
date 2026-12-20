@@ -22,7 +22,6 @@ only thing standing between one fault and a failed audit:
 The demos run in parallel threads, since each mostly waits on leases.
 """
 
-import concurrent.futures
 import unittest
 from typing import Dict, Tuple
 
@@ -41,11 +40,7 @@ def _demo(*extra_args: str) -> support.Run:
 
 
 def _demo_all(cases: Dict[str, Tuple[str, ...]]) -> Dict[str, support.Run]:
-    """Runs one demo per case, all at once."""
-    with concurrent.futures.ThreadPoolExecutor(len(cases)) as pool:
-        futures = {name: pool.submit(_demo, *args)
-                   for name, args in cases.items()}
-        return {name: future.result() for name, future in futures.items()}
+    return support.run_parallel(cases, runner=_demo)
 
 
 def _failed_checks(run: support.Run) -> set:
