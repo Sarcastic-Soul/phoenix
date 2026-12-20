@@ -399,6 +399,9 @@ class Store:
             event_totals = self._conn.execute(
                 "SELECT kind, COUNT(*) AS n FROM events GROUP BY kind"
             ).fetchall()
+            done_steps = self._conn.execute(
+                "SELECT COUNT(*) FROM steps WHERE status = ?", (DONE,)
+            ).fetchone()[0]
         steps_by_workflow: Dict[str, List[Dict[str, Any]]] = {}
         for step in steps:
             steps_by_workflow.setdefault(step["workflow_id"], []).append(
@@ -407,6 +410,7 @@ class Store:
                   "lease_owner")})
         return {
             "counts": self.counts(),
+            "done_steps": done_steps,
             "event_totals": {row["kind"]: row["n"] for row in event_totals},
             "workflows": [
                 {"id": wf["id"], "status": wf["status"],

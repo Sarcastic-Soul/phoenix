@@ -1,63 +1,422 @@
 """Command-line entry point: `python3 -m phoenix <command>`.
 
-Subcommands are added as each part of the system lands. For now this checks
-the Python version and prints the version, so a fresh clone can confirm the
-toolchain works before anything else runs.
+Commands:
+  demo     start a fresh system, run transfer workflows, audit the result
+  up       start the system and keep it running
+  submit   send workflows from a JSON file to a running system
+  status   show workflow progress
+  kill     hard-kill one process (coordinator, ledger, worker-N, worker)
+  audit    check the invariants against a running system
+
+Exit codes: 0 success, 1 error, 2 bad usage, 3 an invariant failed,
+4 no running system found.
 """
 
 import argparse
+import json
+import os
+import random
+import signal
 import sys
-from typing import List, Optional
+import time
+from typing import Any, Dict, List, Optional
 
 import phoenix
 
+DEFAULT_DATA_DIR = ".phoenix-data"
+EXIT_ERROR = 1
+EXIT_INVARIANT_FAILED = 3
+EXIT_NOT_RUNNING = 4
+
+
+class CliError(Exception):
+    """An error to report to the user as one line, with an exit code."""
+
+    def __init__(self, message: str, code: int = EXIT_ERROR) -> None:
+        super().__init__(message)
+        self.code = code
+
 
 def _check_python_version() -> None:
-    """Exits with a friendly message if Python is too old.
-
-    Raises:
-        SystemExit: If the running interpreter is older than MIN_PYTHON.
-    """
+    """Exits with a friendly message if Python is too old."""
     if sys.version_info < phoenix.MIN_PYTHON:
         wanted = ".".join(str(part) for part in phoenix.MIN_PYTHON)
         found = ".".join(str(part) for part in sys.version_info[:3])
         sys.stderr.write(
             f"PHOENIX needs Python {wanted} or newer, found {found}.\n")
-        raise SystemExit(1)
+        raise SystemExit(EXIT_ERROR)
+
+
+def _probability(text: str) -> float:
+    value = float(text)
+    if not 0.0 <= value <= 1.0:
+        raise argparse.ArgumentTypeError("must be between 0 and 1")
+    return value
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Builds the top-level argument parser.
-
-    Returns:
-        The configured parser.
-    """
+    """Builds the argument parser for every command."""
     parser = argparse.ArgumentParser(
         prog="phoenix",
-        description=(
-            "A durable workflow engine you can kill -9, plus a chaos "
-            "verifier that proves it."),
-    )
-    parser.add_argument(
-        "--version", action="version",
-        version=f"phoenix {phoenix.__version__}")
+        description=("A durable workflow engine you can kill -9, plus a "
+                     "chaos verifier that proves it."))
+    parser.add_argument("--version", action="version",
+                        version=f"phoenix {phoenix.__version__}")
+    parser.add_argument("--data-dir", default=DEFAULT_DATA_DIR,
+                        help="where databases live (default: %(default)s)")
+    commands = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    def add_system_options(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("--workers", type=_positive_int, default=3)
+        sub.add_argument("--unsafe", action="store_true",
+                         help="turn OFF the ledger's fencing and dedup")
+        sub.add_argument("--crash-after-effect", type=_probability,
+                         default=0.0, metavar="P",
+                         help="chance a worker dies right after an effect")
+        sub.add_argument("--stall", type=_probability, default=0.0,
+                         metavar="P",
+                         help="chance a worker freezes past its lease")
+        sub.add_argument("--seed", type=int, default=None)
+
+    demo = commands.add_parser("demo", help="run a full demo and audit it")
+    add_system_options(demo)
+    demo.add_argument("--workflows", type=_positive_int, default=20)
+    demo.add_argument("--exit", action="store_true",
+                      help="stop after the audit instead of staying up")
+
+    up = commands.add_parser("up", help="start the system and keep it up")
+    add_system_options(up)
+    up.add_argument("--fresh", action="store_true",
+                    help="delete previous databases first")
+
+    submit = commands.add_parser("submit", help="submit workflows from JSON")
+    submit.add_argument("file", help="a workflow object or a list of them")
+    submit.add_argument("--count", type=_positive_int, default=1,
+                        help="submit this many copies (ids get a suffix)")
+
+    commands.add_parser("status", help="show workflow progress")
+
+    kill = commands.add_parser("kill", help="hard-kill one process")
+    kill.add_argument("target",
+                      help="coordinator, ledger, worker-N, or worker (random)")
+
+    commands.add_parser("audit", help="check invariants on a running system")
+
+    # Internal: how the supervisor starts each process. Given no help text,
+    # so argparse leaves it out of --help.
+    run = commands.add_parser("_run")
+    run.add_argument("role", choices=["coordinator", "ledger", "worker"])
+    run.add_argument("--port", type=int)
+    run.add_argument("--db")
+    run.add_argument("--unsafe", action="store_true")
+    run.add_argument("--name")
+    run.add_argument("--coordinator")
+    run.add_argument("--ledger")
+    run.add_argument("--crash-after-effect", type=_probability, default=0.0)
+    run.add_argument("--stall", type=_probability, default=0.0)
+    run.add_argument("--seed", type=int, default=None)
     return parser
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    """Runs the CLI.
+# ----- helpers that talk to a running system -------------------------------
 
-    Args:
-        argv: Arguments without the program name. Defaults to sys.argv[1:].
+def _cluster(data_dir: str) -> Dict[str, Any]:
+    from phoenix import supervisor  # pylint: disable=import-outside-toplevel
+    try:
+        return supervisor.read_cluster(data_dir)
+    except FileNotFoundError as err:
+        raise CliError(
+            f"no running PHOENIX found in {data_dir!r}. Start one with: "
+            "python3 -m phoenix up", EXIT_NOT_RUNNING) from err
 
-    Returns:
-        The process exit code.
+
+def _get(url: str) -> Any:
+    from phoenix import httpkit  # pylint: disable=import-outside-toplevel
+    try:
+        status, body = httpkit.call("GET", url, timeout=5.0)
+    except httpkit.Unreachable as err:
+        raise CliError(f"cannot reach {url} (is it restarting? try again "
+                       "in a second)", EXIT_NOT_RUNNING) from err
+    if status != 200:
+        raise CliError(f"{url} answered {status}: {body}")
+    return body
+
+
+def _load_workflows(path: str, count: int) -> List[Dict[str, Any]]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            loaded = json.load(fh)
+    except FileNotFoundError as err:
+        raise CliError(f"file not found: {path}") from err
+    except (json.JSONDecodeError, UnicodeDecodeError) as err:
+        raise CliError(f"{path} is not valid JSON: {err}") from err
+    items = loaded if isinstance(loaded, list) else [loaded]
+    if count == 1:
+        return items
+    copies = []
+    for number in range(1, count + 1):
+        for item in items:
+            copy = dict(item) if isinstance(item, dict) else item
+            if isinstance(copy, dict) and isinstance(copy.get("id"), str):
+                copy["id"] = f"{copy['id']}-{number}"
+            copies.append(copy)
+    return copies
+
+
+def _submit_all(coordinator_url: str,
+                items: List[Any]) -> int:
+    """Submits workflows, printing one line each. Returns failures."""
+    from phoenix import httpkit  # pylint: disable=import-outside-toplevel
+    failures = 0
+    for item in items:
+        try:
+            status, body = httpkit.call("POST", coordinator_url + "/workflows",
+                                        item, timeout=5.0)
+        except httpkit.Unreachable as err:
+            raise CliError(f"coordinator unreachable: {err}",
+                           EXIT_NOT_RUNNING) from err
+        if status in (200, 201):
+            verb = "submitted" if body["created"] else "already exists"
+            print(f"{verb}: {body['id']}")
+        else:
+            failures += 1
+            error = body.get("error") if isinstance(body, dict) else body
+            print(f"rejected ({status}): {error}")
+    return failures
+
+
+def _demo_transfers(count: int, seed: Optional[int]) -> List[Dict[str, Any]]:
+    from phoenix import ledger  # pylint: disable=import-outside-toplevel
+    rng = random.Random(seed)
+    accounts = sorted(ledger.DEFAULT_ACCOUNTS)
+    transfers = []
+    for number in range(1, count + 1):
+        source, target = rng.sample(accounts, 2)
+        transfers.append({
+            "id": f"transfer-{number:03d}",
+            "steps": ["debit", "credit", "notify"],
+            "input": {"from": source, "to": target,
+                      "amount": rng.randint(1, 100)},
+        })
+    return transfers
+
+
+def _audit(cluster: Dict[str, Any]) -> bool:
+    from phoenix import audit  # pylint: disable=import-outside-toplevel
+    state = _get(cluster["coordinator_url"] + "/state")
+    ledger_audit = _get(cluster["ledger_url"] + "/audit")
+    results = audit.check(state, ledger_audit)
+    attempts = ledger_audit["attempts"]
+    print(f"ledger attempts: {attempts['applied']} applied, "
+          f"{attempts['deduped']} deduped, {attempts['stale']} stale "
+          f"(mode: {'safe' if ledger_audit['safe'] else 'UNSAFE'})")
+    totals = state["event_totals"]
+    print(f"coordinator: {totals.get('lease_taken_over', 0)} leases taken "
+          f"over, {totals.get('stale_completion_rejected', 0)} stale "
+          f"completions rejected")
+    print(audit.format_table(results))
+    passed = all(result.ok for result in results)
+    print("PASS" if passed else "FAIL")
+    return passed
+
+
+# ----- commands -------------------------------------------------------------
+
+def _stop_on_sigterm() -> None:
+    """Treats SIGTERM like Ctrl-C, so the supervisor stops its children.
+
+    Without this, `kill <supervisor pid>` would leave the coordinator, the
+    ledger and the workers running with no parent.
     """
+    def handler(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, handler)
+
+
+def _options(args: argparse.Namespace) -> Any:
+    from phoenix import supervisor  # pylint: disable=import-outside-toplevel
+    return supervisor.Options(
+        data_dir=args.data_dir, workers=args.workers, unsafe=args.unsafe,
+        crash_after_effect=args.crash_after_effect, stall=args.stall,
+        seed=args.seed)
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    from phoenix import log  # pylint: disable=import-outside-toplevel
+    from phoenix import supervisor  # pylint: disable=import-outside-toplevel
+    _stop_on_sigterm()
+    if args.fresh:
+        supervisor.reset_data_dir(args.data_dir)
+    system = supervisor.Supervisor(_options(args))
+    system.start()
+    log.say("supervisor", f"up. dashboard: {system.coordinator_url}/  "
+            "(Ctrl-C to stop)")
+    system.run_forever()
+    return 0
+
+
+def cmd_demo(args: argparse.Namespace) -> int:
+    from phoenix import log  # pylint: disable=import-outside-toplevel
+    from phoenix import supervisor  # pylint: disable=import-outside-toplevel
+    _stop_on_sigterm()
+    supervisor.reset_data_dir(args.data_dir)
+    system = supervisor.Supervisor(_options(args))
+    try:
+        system.start()
+        log.say("supervisor", f"dashboard: {system.coordinator_url}/")
+        transfers = _demo_transfers(args.workflows, args.seed)
+        _submit_all(system.coordinator_url, transfers)
+        log.say("supervisor", f"submitted {len(transfers)} transfers. Try "
+                "in another terminal: python3 -m phoenix kill coordinator")
+        cluster = supervisor.read_cluster(args.data_dir)
+        _wait_until_finished(system, cluster)
+        passed = _audit(supervisor.read_cluster(args.data_dir))
+        if args.exit:
+            return 0 if passed else EXIT_INVARIANT_FAILED
+        log.say("supervisor", "still running; Ctrl-C to stop")
+        system.run_forever()
+        return 0 if passed else EXIT_INVARIANT_FAILED
+    finally:
+        system.stop()
+
+
+def _wait_until_finished(system: Any, cluster: Dict[str, Any],
+                         timeout: float = 300.0) -> None:
+    """Keeps supervising until no workflow is running, printing progress."""
+    from phoenix import httpkit  # pylint: disable=import-outside-toplevel
+    from phoenix import log  # pylint: disable=import-outside-toplevel
+    deadline = time.monotonic() + timeout
+    last_report = 0.0
+    while time.monotonic() < deadline:
+        system.watch_once()
+        try:
+            _, state = httpkit.call("GET", cluster["coordinator_url"] +
+                                    "/state", timeout=2.0)
+        except httpkit.Unreachable:
+            time.sleep(0.2)
+            continue
+        counts = state["counts"]
+        if time.monotonic() - last_report > 2.0:
+            log.say("progress", f"{counts['COMPLETED']} completed, "
+                    f"{counts['RUNNING']} running, {counts['FAILED']} failed")
+            last_report = time.monotonic()
+        if counts["RUNNING"] == 0:
+            return
+        time.sleep(0.2)
+    raise CliError(f"workflows still running after {timeout:.0f}s")
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    cluster = _cluster(args.data_dir)
+    items = _load_workflows(args.file, args.count)
+    failures = _submit_all(cluster["coordinator_url"], items)
+    return EXIT_ERROR if failures else 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cluster = _cluster(args.data_dir)
+    state = _get(cluster["coordinator_url"] + "/state")
+    counts = state["counts"]
+    print(f"workflows: {counts['COMPLETED']} completed, {counts['RUNNING']} "
+          f"running, {counts['FAILED']} failed")
+    for workflow in state["workflows"]:
+        if workflow["status"] == "COMPLETED":
+            continue
+        steps = " ".join(
+            f"{s['name']}:{s['status'].lower()}(try {s['attempts']})"
+            for s in workflow["steps"])
+        print(f"  {workflow['id']:<20} {workflow['status']:<9} {steps}")
+    print(f"dashboard: {cluster['dashboard_url']}")
+    return 0
+
+
+def cmd_kill(args: argparse.Namespace) -> int:
+    cluster = _cluster(args.data_dir)
+    pids = cluster["pids"]
+    target = args.target
+    if target == "worker":
+        workers = sorted(name for name in pids if name.startswith("worker-"))
+        target = random.choice(workers)
+    if target not in pids:
+        raise CliError(f"unknown target {args.target!r}; choose from: "
+                       f"worker, {', '.join(sorted(pids))}")
+    # SIGKILL on Linux and macOS. Windows has no SIGKILL; there os.kill
+    # calls TerminateProcess, which is just as abrupt.
+    hard = getattr(signal, "SIGKILL", signal.SIGTERM)
+    try:
+        os.kill(pids[target], hard)
+    except (ProcessLookupError, PermissionError, OSError) as err:
+        raise CliError(f"could not kill {target} (pid {pids[target]}): "
+                       f"{err}") from err
+    print(f"killed {target} (pid {pids[target]}); the supervisor will "
+          "restart it")
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    passed = _audit(_cluster(args.data_dir))
+    return 0 if passed else EXIT_INVARIANT_FAILED
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Runs one process of the system. Used by the supervisor only."""
+    # Imported here so `--help` and `--version` stay fast and so each
+    # process only loads what it needs.
+    # pylint: disable=import-outside-toplevel
+    if args.role == "coordinator":
+        from phoenix import coordinator
+        coordinator.serve(args.port, args.db, _dashboard_html())
+    elif args.role == "ledger":
+        from phoenix import ledger_server
+        ledger_server.serve(args.port, args.db, safe=not args.unsafe)
+    else:
+        from phoenix import worker
+        faults = worker.Faults(args.crash_after_effect, args.stall, args.seed)
+        try:
+            worker.Worker(args.name, args.coordinator, args.ledger,
+                          faults).run()
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
+def _dashboard_html() -> Optional[bytes]:
+    path = os.path.join(os.path.dirname(__file__), "dashboard.html")
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+_COMMANDS = {
+    "demo": cmd_demo, "up": cmd_up, "submit": cmd_submit,
+    "status": cmd_status, "kill": cmd_kill, "audit": cmd_audit,
+    "_run": cmd_run,
+}
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Runs the CLI and returns the exit code."""
     _check_python_version()
     parser = build_parser()
-    parser.parse_args(argv)
-    parser.print_help()
-    return 0
+    args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help()
+        return 0
+    try:
+        return _COMMANDS[args.command](args)
+    except CliError as err:
+        sys.stderr.write(f"phoenix: {err}\n")
+        return err.code
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

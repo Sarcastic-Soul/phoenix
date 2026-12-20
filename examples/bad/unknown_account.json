@@ -1,0 +1,1 @@
+{"steps": ["debit", "credit"], "input": {"from": "acct-01", "to": "acct-99", "amount": 5}}

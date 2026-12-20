@@ -1,0 +1,1 @@
+{"steps": ["debit", "launch_rocket"], "input": {"from": "acct-01", "to": "acct-02", "amount": 5}}

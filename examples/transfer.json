@@ -1,0 +1,5 @@
+{
+  "id": "transfer-example",
+  "steps": ["debit", "credit", "notify"],
+  "input": {"from": "acct-01", "to": "acct-02", "amount": 25}
+}
