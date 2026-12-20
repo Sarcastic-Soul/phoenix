@@ -68,9 +68,9 @@ FAIL
 Every step attempt carries two things to the ledger (the service with side effects):
 
 1. **An idempotency key**, `"<workflow>/<step>"`. The ledger saves each key's result in the same transaction as the change itself. A repeat gets the saved result and changes nothing. This is what the "applied once" guarantee rests on.
-2. **A fencing token**, a number from a counter that only goes up, handed out with every lease. The ledger refuses a token older than one it has already seen for that key, and the coordinator refuses a completion from anyone but the current lease holder. This stops a *zombie* (a worker that froze, lost its lease and woke up later) from acting after its replacement.
+2. **A fencing token**, a number from a counter that only goes up, handed out with every lease. The ledger refuses a token older than one it has already seen for that key, and the coordinator refuses a completion that does not carry the step's current token. This stops a *zombie* (a worker that froze, lost its lease and woke up later) from acting after its replacement.
 
-Fencing alone would not be enough: a zombie that reaches the ledger *before* its replacement still gets through, and only dedup makes that harmless. The two together cover both orders. Tests show each case (`tests/test_worker.py`, `tests/test_ledger.py`).
+To be precise about which one does the work: **dedup is what keeps the money right.** Fencing alone would not be enough, because a zombie that reaches the ledger *before* its replacement still gets through, and only dedup makes that harmless. For these transfers, which are safe to replay, dedup alone would be enough. Fencing is there for effects that are *not* safe to replay, and it makes zombies visible ("zombie writes fenced off" in the chaos report). Tests show both orders (`tests/test_worker.py`, `tests/test_ledger.py`).
 
 ## How it works
 
@@ -95,7 +95,7 @@ Fencing alone would not be enough: a zombie that reaches the ledger *before* its
 - **Ledger.** Ten accounts holding 1000 each. It applies debits, credits and notifications, with the dedup and fencing checks above, and logs every attempt for the audit.
 - **Workers.** They claim a step, do it, call the ledger and report back. While a service is down they retry with backoff and jitter. For testing they can crash or stall on purpose: at random (`--crash-after-effect P`, `--stall P`) or at one exact point (`--crash-at STEP:before|after`).
 - **Supervisor.** Plays the part of systemd or Kubernetes: it starts every process and restarts any that dies.
-- **Chaos verifier.** A seeded kill schedule plus a steady stream of new transfers, then a pause for the system to settle, then the audit. The same seed gives the same kills and the same workload, so a failure can be replayed.
+- **Chaos verifier.** A seeded kill schedule plus a steady stream of new transfers, then a pause for the system to settle, then the audit. The same seed gives the same kill schedule, the same transfers and the same worker faults, so a failure can be replayed. Exact counts still vary a little, because real processes race.
 
 ## The audit
 
@@ -158,12 +158,15 @@ The tests were themselves tested by mutation: small bugs were planted one at a t
 - **Standard library only.** Judges run it on a fresh clone with no setup. SQLite, `http.server` and `subprocess` are enough.
 - **Real OS processes, real `kill -9`.** Threads that "pretend to crash" don't lose memory the way a killed process does. The supervisor uses `Popen.kill()` (SIGKILL, or TerminateProcess on Windows).
 - **SQLite as the source of truth.** WAL plus `BEGIN IMMEDIATE` gives atomic, durable changes with one file and no server. The coordinator keeps nothing important in memory.
-- **Dedup *and* fencing.** Dedup makes repeats harmless; fencing stops late writers. Each covers a case the other misses (see above).
+- **Dedup *and* fencing.** Dedup makes repeats harmless and carries the guarantee; fencing stops late writers, which matters for effects that are not safe to replay (see above).
 - **Leases with heartbeats, not a fixed time limit per step.** A slow step that is still alive keeps its work, and a dead one loses it within one lease.
 - **Seeded chaos.** Random enough to find surprises, repeatable enough to debug them. A failed run prints the exact command to replay it.
 - **Safety rails around the demo.** Internal routes need a per-run random token, so another program on the machine can't forge completions or move money. Services listen on 127.0.0.1 only. A lock file stops two systems sharing a data folder. Child processes exit by themselves if the supervisor dies.
 
 ## Limits (on purpose)
+
+- **No compensation.** A workflow that fails for good after its debit stays half-applied: PHOENIX has no undo step (no saga). The audit reports it as FAILED, so it is never hidden.
+- **Chaos injects process kills and worker stalls only.** No network delays, dropped replies, clock skew or disk faults.
 
 - **One machine, one coordinator.** Durability comes from the disk, not from replication. Lose the disk and you lose the state.
 - **Power loss is not tested.** `synchronous=FULL` is set for it, but `kill -9` never loses the OS page cache, so the tests can't show it.

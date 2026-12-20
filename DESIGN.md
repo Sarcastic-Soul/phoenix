@@ -37,6 +37,19 @@ This file walks through every place a crash can land and what keeps the result r
 | 11 | Coordinator down for longer than a lease | Heartbeats fail meanwhile; when it is back, those leases have expired | Steps are taken over with bigger tokens: wasted work, but windows 4 and 5 keep it safe | chaos |
 | 12 | Supervisor (`kill -9`) | Every child notices within about a second and exits | Each child checks on its parent; `cluster.json` is detected as stale by its pid; the next `up` takes over the leftover lock and recovers from the databases | `test_cli` supervisor kill test |
 | 13 | Same workflow submitted twice | Second submit returns "already exists" | Submit is idempotent by workflow id; the same id with different input is a 409 | `test_store` submit tests |
+| 14 | Ledger unreachable for more than 30 s | The worker gives up on the step | Its lease expires and the step is redone; dedup makes the redo safe if the first call did land | not tested directly: chaos restarts the ledger within a second. The redo follows the same path as windows 1 and 2 |
+| 15 | A step keeps failing (5 errors) after its debit landed | The workflow is marked FAILED | Nothing is applied twice, but the transfer stays half-done: there is no compensation step. The audit reports FAILED | `test_store` failure tests |
+
+## What the audit cannot see
+
+- It checks that each effect's key exists and each balance is right, not the content of a notification.
+- It counts workflows against accepted submissions; it does not compare their ids.
+- It only sees the ledger. An effect on some other system would need its own check.
+- A run that has not settled when the time runs out also fails the effect and balance checks, because steps are still in flight. That is a liveness failure, not lost money; "all workflows completed" fails too, which tells the two apart.
+
+## Faults that are not injected
+
+Chaos uses process kills (SIGKILL) and worker stalls. It does not drop, delay or duplicate network messages, skew clocks, fill disks, or kill the supervisor during a chaos run (a separate test does that). Restoring an older coordinator database would make fencing tokens go backwards against the ledger's memory, and steps would be refused as stale; PHOENIX assumes its database files are never rolled back. The ledger's dedup returns the saved result for a key without checking that the request is the same operation; keys are made by the coordinator, so this holds as long as only PHOENIX workers can call the ledger, which the run token enforces.
 
 ## Why both dedup and fencing
 
@@ -51,7 +64,7 @@ The ledger counts its own effects, so a check like "no key applied twice" depend
 
 ## Security model (small, on purpose)
 
-Services listen on 127.0.0.1 only. The supervisor makes a random token for each run and passes it to its children through their environment. The worker-only routes (`/claim`, `/heartbeat`, `/complete`, `/fail`) and the ledger's `/apply` refuse any call without it. Read-only routes and `/workflows` stay open, so the dashboard and the CLI need no setup. Workflows are checked strictly before they are stored: known steps only, debit and credit always together (debit first, so money is never destroyed), known accounts, amounts from 1 to 1000, no unknown fields.
+Services listen on 127.0.0.1 only. The supervisor makes a random token for each run and passes it to its children through their environment. The worker-only routes (`/claim`, `/heartbeat`, `/complete`, `/fail`) and the ledger's `/apply` refuse any call without it. Read-only routes and `/workflows` stay open, so the dashboard and the CLI need no setup. Workflows are checked strictly before they are stored: known steps only, debit and credit always together with the debit first (so the books balance once a workflow finishes), known accounts, amounts from 1 to 1000, no unknown fields.
 
 ## What was cut
 
