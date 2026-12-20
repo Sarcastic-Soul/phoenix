@@ -12,11 +12,12 @@ DEBIT = {"type": "debit", "account": "acct-01", "amount": 5}
 class LedgerTestCase(unittest.TestCase):
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.path = os.path.join(self._tmp.name, "ledger.db")
-
-    def tearDown(self) -> None:
-        self._tmp.cleanup()
+        tmp = tempfile.TemporaryDirectory()
+        # Cleanups run last-in, first-out: registering this first means the
+        # folder is removed after every ledger is closed. Windows cannot
+        # delete a database file that is still open.
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, "ledger.db")
 
     def open(self, safe: bool = True) -> ledger_lib.Ledger:
         ledger = ledger_lib.Ledger(self.path, safe=safe)

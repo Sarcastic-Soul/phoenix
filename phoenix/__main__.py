@@ -415,6 +415,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     except CliError as err:
         sys.stderr.write(f"phoenix: {err}\n")
         return err.code
+    except OSError as err:
+        # Includes the supervisor's StartupError and "port in use".
+        sys.stderr.write(f"phoenix: {err}\n")
+        return EXIT_ERROR
     except KeyboardInterrupt:
         return 130
 

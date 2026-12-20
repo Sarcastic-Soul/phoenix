@@ -10,6 +10,7 @@ retry on.
 import http.server
 import json
 import socket
+import socketserver
 import sys
 import urllib.error
 import urllib.request
@@ -22,6 +23,10 @@ MAX_BODY_BYTES = 64 * 1024
 # A handler gets the parsed JSON body (None for GET) and returns
 # (status, json_body).
 Handler = Callable[[Any], Tuple[int, Any]]
+
+# Every PHOENIX call goes to 127.0.0.1. Ignore HTTP_PROXY and the OS proxy
+# settings, which on a corporate laptop would send local calls to a proxy.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class HttpError(Exception):
@@ -53,6 +58,17 @@ class JsonServer(http.server.ThreadingHTTPServer):
         self.routes = routes
         self.static = static or {}
         super().__init__((host, port), _RequestHandler)
+
+    def server_bind(self) -> None:
+        """Binds without the reverse-DNS lookup HTTPServer normally does.
+
+        HTTPServer.server_bind calls socket.getfqdn(), which can hang for
+        many seconds on macOS. We only serve 127.0.0.1, so skip it.
+        """
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 
 class _RequestHandler(http.server.BaseHTTPRequestHandler):
@@ -160,7 +176,7 @@ def call(method: str, url: str, body: Any = None,
     if data is not None:
         request.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             return response.status, _parse(response.read())
     except urllib.error.HTTPError as err:
         return err.code, _parse(err.read())

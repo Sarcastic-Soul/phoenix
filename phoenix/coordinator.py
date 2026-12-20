@@ -98,14 +98,14 @@ def serve(port: int, db_path: str,
     """Runs the coordinator until the process is stopped."""
     store = store_lib.Store(db_path)
     found = store.recover(time.time())
-    log.say("coordinator",
-            f"started on :{port}; recovery found {found['in_flight']} "
-            f"leases in flight, requeued {found['requeued']} expired")
     coordinator = Coordinator(store, dashboard_html)
     static = {}
     if dashboard_html is not None:
         static["/"] = ("text/html; charset=utf-8", dashboard_html)
     server = httpkit.JsonServer(port, coordinator.routes(), static)
+    log.say("coordinator",
+            f"listening on :{port}; recovery found {found['in_flight']} "
+            f"leases in flight, requeued {found['requeued']} expired")
     try:
         server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:

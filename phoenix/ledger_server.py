@@ -39,8 +39,8 @@ def serve(port: int, db_path: str, safe: bool) -> None:
     """Runs the ledger service until the process is stopped."""
     ledger = ledger_lib.Ledger(db_path, safe=safe)
     mode = "safe" if safe else "UNSAFE (fencing and dedup are OFF)"
-    log.say("ledger", f"started on :{port}, mode {mode}")
     server = httpkit.JsonServer(port, _routes(ledger))
+    log.say("ledger", f"listening on :{port}, mode {mode}")
     try:
         server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:

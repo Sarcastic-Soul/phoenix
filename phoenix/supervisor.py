@@ -31,6 +31,10 @@ _OWNED_FILES = (
 )
 
 
+class StartupError(OSError):
+    """A service did not come up in time."""
+
+
 class Options:
     """Settings for one supervised run.
 
@@ -140,7 +144,8 @@ class Supervisor:
             except httpkit.Unreachable:
                 pass
             time.sleep(0.1)
-        raise RuntimeError(f"{url} did not become healthy in {timeout}s")
+        raise StartupError(
+            f"{url} did not answer within {timeout:.0f}s; see the log above")
 
     def _write_cluster_file(self) -> None:
         with self._lock:
