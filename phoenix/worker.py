@@ -43,6 +43,8 @@ WORK_SECONDS = 0.15
 # safe: the lease expires and the step is redone, and the ledger dedups it.
 REPORT_DEADLINE_SECONDS = 30.0
 CRASH_EXIT_CODE = 137
+# A 5xx this many times in a row is reported, not retried further.
+MAX_SERVER_ERRORS = 3
 
 
 class Faults:
@@ -121,18 +123,24 @@ class _Heartbeat:
 
 def _retry(action: Callable[[], Tuple[int, Any]], deadline: float,
            rng: random.Random) -> Optional[Tuple[int, Any]]:
-    """Calls `action` until it gets a non-5xx answer or the deadline passes.
+    """Calls `action` until it gets an answer or the deadline passes.
 
-    A 5xx is treated like an outage: the service may be mid-restart, and
-    the request is safe to repeat. Backoff doubles from 50 ms up to 1 s,
+    While the service is unreachable, keep trying until the deadline: it
+    is probably restarting. A 5xx is retried a few times too, then
+    returned, so a server bug that repeats ends in a reported failure
+    rather than an endless loop. Backoff doubles from 50 ms up to 1 s,
     with jitter so that many workers reconnecting at once do not retry in
     lockstep.
     """
     delay = 0.05
+    server_errors = 0
     while True:
         try:
             answer = action()
             if answer[0] < 500:
+                return answer
+            server_errors += 1
+            if server_errors >= MAX_SERVER_ERRORS:
                 return answer
         except httpkit.Unreachable:
             pass

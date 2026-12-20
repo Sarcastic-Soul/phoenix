@@ -166,6 +166,8 @@ class LiveSystemTest(unittest.TestCase):
         second = self.phoenix("up")
         self.assertEqual(second.returncode, 1)
         self.assertIn("already running", second.stderr)
+        # ...and it must not have touched the running system's files.
+        self.assertEqual(self.phoenix("status").returncode, 0)
 
         deadline = time.monotonic() + 60
         while True:

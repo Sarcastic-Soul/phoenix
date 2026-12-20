@@ -159,6 +159,9 @@ class BadInputTest(ServersTestCase):
                         b"\r\n\r\n", b"411"),
             "odd length": (b"POST /workflows HTTP/1.1\r\nHost: x\r\n"
                            b"Content-Length: 1_0\r\n\r\n", b"400"),
+            "endless length": (b"POST /workflows HTTP/1.1\r\nHost: x\r\n"
+                               b"Content-Length: " + b"9" * 5000 +
+                               b"\r\n\r\n", b"400"),
             "too big": (b"POST /workflows HTTP/1.1\r\nHost: x\r\n"
                         b"Content-Length: 99999999\r\n\r\n", b"413"),
             "unknown path": (b"GET /nope HTTP/1.1\r\nHost: x\r\n\r\n",

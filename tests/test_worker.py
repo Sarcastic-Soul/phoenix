@@ -13,6 +13,7 @@ The lease is shortened to about a second so the tests stay quick.
 import contextlib
 import io
 import os
+import random
 import tempfile
 import threading
 import time
@@ -102,6 +103,36 @@ class LiveSystemTestCase(unittest.TestCase):
         results = audit.check(self.store.snapshot(), self.ledger.audit(),
                               self.store.export(), expected_workflows=1)
         self.assertEqual([r for r in results if not r.ok], [])
+
+
+class RetryTest(unittest.TestCase):
+
+    def test_repeated_server_error_is_returned_not_retried_forever(
+            self) -> None:
+        calls = []
+
+        def always_500() -> Any:
+            calls.append(1)
+            return 500, {"error": "boom"}
+
+        answer = worker_lib._retry(  # pylint: disable=protected-access
+            always_500, time.monotonic() + 30, random.Random(1))
+        self.assertEqual(answer[0], 500)
+        self.assertEqual(len(calls), worker_lib.MAX_SERVER_ERRORS)
+
+    def test_outage_is_retried_until_the_service_answers(self) -> None:
+        answers = [httpkit.Unreachable("down")] * 3 + [(200, {"ok": 1})]
+
+        def flaky() -> Any:
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        self.assertEqual(
+            worker_lib._retry(  # pylint: disable=protected-access
+                flaky, time.monotonic() + 30, random.Random(1)),
+            (200, {"ok": 1}))
 
 
 class HeartbeatTest(LiveSystemTestCase):

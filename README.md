@@ -144,7 +144,7 @@ Bad input gets a clear one-line error, never a stack trace. Try the files in `ex
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v      # 81 tests, about 80 seconds
+python3 -m unittest discover -s tests -v      # 86 tests, about 90 seconds
 ```
 
 - **Unit:** store, ledger, workflow rules, the audit (each check is shown a broken system it must fail on), and the HTTP layer (bad input, framing, the token).

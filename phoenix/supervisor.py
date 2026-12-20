@@ -42,6 +42,8 @@ RESTART_DELAY_SECONDS = 0.5
 MAX_RESTART_DELAY_SECONDS = 5.0
 # A process that lived at least this long gets its restart delay reset.
 HEALTHY_UPTIME_SECONDS = 10.0
+# Pause before reading the lock back, to see who won a start-up race.
+LOCK_SETTLE_SECONDS = 0.2
 # Files `--fresh` may delete. Nothing else in the data directory is touched.
 _OWNED_FILES = (
     "coordinator.db", "coordinator.db-wal", "coordinator.db-shm",
@@ -87,14 +89,27 @@ def _check_data_dir(data_dir: str) -> None:
         raise StartupError(f"data dir {data_dir!r} is a file, not a folder")
 
 
-def running_supervisor(data_dir: str) -> Optional[int]:
-    """Returns the pid of a live supervisor using `data_dir`, if any."""
+def _read_lock(data_dir: str) -> Optional[int]:
     try:
         with open(os.path.join(data_dir, LOCK_FILE), encoding="utf-8") as fh:
-            pid = int(fh.read().strip() or 0)
+            return int(fh.read().strip())
     except (OSError, ValueError):
         return None
-    return pid if pid != os.getpid() and procutil.pid_alive(pid) else None
+
+
+def running_supervisor(data_dir: str) -> Optional[int]:
+    """Returns the pid of a live supervisor using `data_dir`, if any."""
+    pid = _read_lock(data_dir)
+    if pid is None or pid == os.getpid() or not procutil.pid_alive(pid):
+        return None
+    return pid
+
+
+def _already_running(data_dir: str, pid: int) -> StartupError:
+    return StartupError(
+        f"a PHOENIX system is already running in {data_dir!r} (pid {pid}). "
+        f"Stop it first, or use another --data-dir. If that process is not "
+        f"PHOENIX, delete {os.path.join(data_dir, LOCK_FILE)}")
 
 
 def reset_data_dir(data_dir: str) -> None:
@@ -106,9 +121,7 @@ def reset_data_dir(data_dir: str) -> None:
     _check_data_dir(data_dir)
     pid = running_supervisor(data_dir)
     if pid is not None:
-        raise StartupError(
-            f"a PHOENIX system is running in {data_dir!r} (pid {pid}); "
-            "stop it first, or use another --data-dir")
+        raise _already_running(data_dir, pid)
     for name in _OWNED_FILES:
         path = os.path.join(data_dir, name)
         if os.path.exists(path):
@@ -123,6 +136,18 @@ def read_cluster(data_dir: str) -> Dict:
     """
     with open(os.path.join(data_dir, CLUSTER_FILE), encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def _replace(src: str, dst: str) -> None:
+    """os.replace, retried briefly: on Windows it fails while another
+    process has `dst` open."""
+    for _attempt in range(40):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    os.replace(src, dst)
 
 
 class Supervisor:
@@ -188,7 +213,7 @@ class Supervisor:
         If anything fails part-way, every process already started is
         stopped before the error is raised, so nothing is left behind.
         """
-        self._acquire_lock()
+        self._acquire_lock()  # On failure nothing was started or written.
         try:
             for name in self.names():
                 self._spawn(name)
@@ -200,23 +225,28 @@ class Supervisor:
             raise
 
     def _acquire_lock(self) -> None:
-        path = os.path.join(self.options.data_dir, LOCK_FILE)
-        for _attempt in range(2):
-            try:
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                pid = running_supervisor(self.options.data_dir)
-                if pid is not None:
-                    raise StartupError(
-                        f"a PHOENIX system is already running in "
-                        f"{self.options.data_dir!r} (pid {pid})") from None
-                os.remove(path)  # Left behind by a supervisor that died.
-                continue
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(str(os.getpid()))
-            self._owns_lock = True
-            return
-        raise StartupError(f"could not take {path}")
+        """Takes supervisor.lock, or fails if a live supervisor holds it.
+
+        The pid is written to a private file first and then moved into
+        place in one step, so nobody ever reads a half-written lock. If two
+        supervisors start at the same moment, both move their file in and
+        the last one wins; each reads the lock back after a short pause,
+        and the loser steps aside.
+        """
+        data_dir = self.options.data_dir
+        pid = running_supervisor(data_dir)
+        if pid is not None:
+            raise _already_running(data_dir, pid)
+        path = os.path.join(data_dir, LOCK_FILE)
+        tmp = f"{path}.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(str(os.getpid()))
+        _replace(tmp, path)
+        time.sleep(LOCK_SETTLE_SECONDS)
+        if _read_lock(data_dir) != os.getpid():
+            raise StartupError(f"another PHOENIX system started in "
+                               f"{data_dir!r} at the same moment")
+        self._owns_lock = True
 
     def _spawn(self, name: str) -> None:
         env = dict(os.environ, **{httpkit.TOKEN_ENV: self.token})
@@ -230,6 +260,12 @@ class Supervisor:
                       timeout: float = 15.0) -> None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            with self._lock:
+                child = self._children.get(role)
+            if child is not None and child.poll() is not None:
+                raise StartupError(f"the {role} exited during start-up "
+                                   f"(code {child.returncode}); see the log "
+                                   "above")
             try:
                 status, body = httpkit.call("GET", url + "/health",
                                             timeout=1.0)
@@ -258,15 +294,11 @@ class Supervisor:
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(info, fh, indent=2)
-        # Atomic, so readers never see half a file. On Windows the replace
-        # fails while another process has the file open, so retry briefly.
-        for _attempt in range(20):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                time.sleep(0.05)
-        log.say("supervisor", "could not update cluster.json (file busy)")
+        # Atomic, so readers never see half a file.
+        try:
+            _replace(tmp, path)
+        except PermissionError:
+            log.say("supervisor", "could not update cluster.json (file busy)")
 
     def kill(self, name: str) -> bool:
         """Hard-kills one process (SIGKILL, or TerminateProcess on Windows).
@@ -302,8 +334,10 @@ class Supervisor:
             # Kills and injected crashes (exit 137, or a negative signal
             # code) are expected. Only an unexplained early death suggests
             # a crash loop.
+            # 15 is what `phoenix kill` leaves on Windows (TerminateProcess
+            # with the SIGTERM number).
             expected = (name in self._killed_on_purpose
-                        or code < 0 or code == 137)
+                        or code < 0 or code in (137, 15))
             self._killed_on_purpose.discard(name)
             if expected or uptime >= HEALTHY_UPTIME_SECONDS:
                 self._quick_deaths[name] = 0
@@ -322,7 +356,12 @@ class Supervisor:
                 return
             del self._restart_due[name]
             self._restarts[name] = self._restarts.get(name, 0) + 1
-            self._spawn(name)
+            try:
+                self._spawn(name)
+            except OSError as err:
+                # E.g. out of processes: try again later, don't give up.
+                log.say("supervisor", f"could not restart {name}: {err}")
+                self._restart_due[name] = now + MAX_RESTART_DELAY_SECONDS
         if due:
             self._write_cluster_file()
 
@@ -343,9 +382,17 @@ class Supervisor:
         A second Ctrl-C while stopping is ignored, so it cannot cut the
         clean-up short and leave children running.
         """
+        saved = {}
         if threading.current_thread() is threading.main_thread():
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                saved[signum] = signal.signal(signum, signal.SIG_IGN)
+        try:
+            self._stop_children()
+        finally:
+            for signum, handler in saved.items():
+                signal.signal(signum, handler)
+
+    def _stop_children(self) -> None:
         self._stopping.set()
         with self._lock:
             children = list(self._children.values())
@@ -359,12 +406,16 @@ class Supervisor:
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
-        for name, owned in ((CLUSTER_FILE, True),
-                            (LOCK_FILE, self._owns_lock)):
+        if not self._owns_lock:
+            # E.g. a second `up` refused by the lock: the files belong to
+            # the system that is running, so leave them alone.
+            return
+        for name in (CLUSTER_FILE, LOCK_FILE):
             path = os.path.join(self.options.data_dir, name)
-            if owned and os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass  # e.g. Windows: another process has it open.
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass  # e.g. Windows: another process has it open.
         self._owns_lock = False

@@ -199,13 +199,15 @@ def _cluster(data_dir: str) -> Dict[str, Any]:
                        "restart the system with: python3 -m phoenix up",
                        EXIT_NOT_RUNNING) from err
     keys = ("supervisor_pid", "coordinator_url", "ledger_url", "pids")
-    if not isinstance(cluster, dict) or any(k not in cluster for k in keys):
+    if (not isinstance(cluster, dict) or any(k not in cluster for k in keys)
+            or not isinstance(cluster["supervisor_pid"], int)
+            or not isinstance(cluster["pids"], dict)):
         raise CliError(f"{data_dir}/cluster.json is incomplete; restart "
                        "the system with: python3 -m phoenix up",
                        EXIT_NOT_RUNNING)
     # A supervisor killed with -9 leaves cluster.json behind. Its pids may
     # now belong to unrelated programs, so never act on them.
-    if not procutil.pid_alive(int(cluster["supervisor_pid"])):
+    if not procutil.pid_alive(cluster["supervisor_pid"]):
         raise not_running
     return cluster
 

@@ -13,6 +13,7 @@ machine cannot claim steps, forge completions or write to the ledger.
 """
 
 import hmac
+import http.client
 import http.server
 import json
 import socket
@@ -90,6 +91,19 @@ class JsonServer(http.server.ThreadingHTTPServer):
         self.server_port = port
 
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """Reports a failed connection in one line, not a stack trace.
+
+        A client that hangs up mid-request (common when chaos kills a
+        worker) is normal, so it is not reported at all.
+        """
+        err = sys.exc_info()[1]
+        if isinstance(err, (ConnectionError, TimeoutError)):
+            return
+        sys.stderr.write(f"connection from {client_address[0]} failed: "
+                         f"{err!r}\n")
+
+
 class _RequestHandler(http.server.BaseHTTPRequestHandler):
     """Parses the request, calls the route, writes JSON back."""
 
@@ -128,7 +142,9 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             raise HttpError(411, "Content-Length header is required")
         length_header = length_header.strip()
         # int() would also accept "1_0" or "+5"; only plain digits are valid.
-        if not length_header.isascii() or not length_header.isdigit():
+        # Also caps the digits, since int() refuses over 4300 of them.
+        if (not length_header.isascii() or not length_header.isdigit()
+                or len(length_header) > 12):
             self.close_connection = True
             raise HttpError(400, "Content-Length must be a whole number")
         length = int(length_header)
@@ -191,8 +207,10 @@ class _RequestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # The client went away; nothing useful to do.
+        except ConnectionError:
+            # The client went away (broken pipe, reset, or on Windows
+            # aborted); nothing useful to do.
+            pass
 
     # pylint: disable-next=redefined-builtin
     def log_message(self, format: str, *args: Any) -> None:
@@ -248,8 +266,10 @@ def call(method: str, url: str, body: Any = None,
     except urllib.error.HTTPError as err:
         with err:  # Closes the response, which holds the socket.
             return err.code, _parse(err.read())
-    except (urllib.error.URLError, ConnectionError, socket.timeout,
-            TimeoutError, ValueError) as err:
+    except (urllib.error.URLError, http.client.HTTPException,
+            ConnectionError, socket.timeout, TimeoutError,
+            ValueError) as err:
+        # HTTPException covers a reply cut short by a killed service.
         raise Unreachable(f"{method} {url}: {err}") from err
 
 

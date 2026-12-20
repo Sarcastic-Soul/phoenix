@@ -33,7 +33,21 @@ def pid_alive(pid: int) -> bool:
         return True  # Exists, but belongs to another user.
     except OSError:
         return False
-    return True
+    return not _is_zombie(pid)
+
+
+def _is_zombie(pid: int) -> bool:
+    """True if `pid` has exited but its parent has not reaped it yet.
+
+    Such a process still answers signal 0. Linux shows it in /proc; on
+    other systems we cannot tell cheaply, so assume it is alive.
+    """
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            # Format: "pid (name) STATE ...". The name may hold spaces.
+            return fh.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return False
 
 
 def _windows_pid_alive(pid: int) -> bool:
@@ -42,14 +56,19 @@ def _windows_pid_alive(pid: int) -> bool:
     synchronize = 0x00100000
     query_limited_information = 0x1000
     wait_timeout = 0x102
+    error_access_denied = 5
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL,
                                      wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     handle = kernel32.OpenProcess(
         synchronize | query_limited_information, False, pid)
     if not handle:
-        return False
+        # Access denied means it exists but belongs to someone else.
+        return ctypes.get_last_error() == error_access_denied
     try:
         # Still running if waiting on it with zero timeout times out.
         return kernel32.WaitForSingleObject(handle, 0) == wait_timeout
