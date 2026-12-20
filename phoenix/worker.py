@@ -20,6 +20,9 @@ Faults can be injected on purpose for the chaos verifier:
 * stall: freeze (heartbeats included) for longer than the lease, like a long
   GC pause, then carry on as if nothing happened. This creates a zombie whose
   token is out of date.
+* crash at: exit at one exact point, "before" or "after" the effect of one
+  named step, on that step's first attempt only. Used by the crash-point
+  tests to prove each failure window on its own, without luck involved.
 """
 
 import os
@@ -49,17 +52,38 @@ class Faults:
         crash_after_effect: Chance per step of exiting right after the
             ledger applied the change.
         stall: Chance per step of freezing for longer than the lease.
+        crash_at: Optional (step name, "before" or "after"): exit at that
+            exact point on the step's first attempt.
     """
 
     def __init__(self, crash_after_effect: float = 0.0, stall: float = 0.0,
-                 seed: Optional[int] = None) -> None:
+                 seed: Optional[int] = None,
+                 crash_at: Optional[Tuple[str, str]] = None) -> None:
         self.crash_after_effect = crash_after_effect
         self.stall = stall
+        self.crash_at = crash_at
         self._random = random.Random(seed)
 
     def roll(self, chance: float) -> bool:
         """Returns True with the given probability."""
         return chance > 0 and self._random.random() < chance
+
+    def crash_point(self, task: Dict[str, Any], when: str) -> bool:
+        """True if this task, at this moment, is the configured crash point."""
+        return (self.crash_at == (task["step"], when)
+                and task.get("attempt") == 1)
+
+
+def parse_crash_at(text: str) -> Tuple[str, str]:
+    """Parses "STEP:before" or "STEP:after".
+
+    Raises:
+        ValueError: If the text is not in that form.
+    """
+    step, _, when = text.partition(":")
+    if not step or when not in ("before", "after"):
+        raise ValueError("expected STEP:before or STEP:after, e.g. debit:after")
+    return step, when
 
 
 class _Heartbeat:
@@ -161,6 +185,9 @@ class Worker:
                 heartbeat.paused.set()
                 time.sleep(lease_seconds * 2)
                 heartbeat.paused.clear()
+            if self.faults.crash_point(task, "before"):
+                log.say(self.name, f"CRASH at {label}, before its effect")
+                os._exit(CRASH_EXIT_CODE)
             outcome, result = self._apply_effect(task)
             if outcome is None:
                 return
@@ -171,7 +198,8 @@ class Worker:
                 log.say(self.name, f"fenced off by ledger on {label} "
                         f"(token {task['fence']} is old); dropping it")
                 return
-            if self.faults.roll(self.faults.crash_after_effect):
+            if (self.faults.crash_point(task, "after")
+                    or self.faults.roll(self.faults.crash_after_effect)):
                 log.say(self.name, f"CRASH injected after effect on {label}")
                 os._exit(CRASH_EXIT_CODE)  # No cleanup: that is the point.
         self._report("/complete", {**ref, "result": result}, label)

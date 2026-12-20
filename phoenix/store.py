@@ -206,7 +206,7 @@ class Store:
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT s.workflow_id, s.idx, s.name, s.status, "
-                "       s.lease_owner, w.input "
+                "       s.lease_owner, s.attempts, w.input "
                 "FROM workflows w JOIN steps s "
                 "  ON s.workflow_id = w.id AND s.idx = w.current_step "
                 "WHERE w.status = ? AND ("
@@ -238,6 +238,7 @@ class Store:
                 "idx": row["idx"],
                 "step": row["name"],
                 "fence": fence,
+                "attempt": row["attempts"] + 1,
                 "input": json.loads(row["input"]),
                 "previous": {p["name"]: json.loads(p["result"])
                              for p in previous},

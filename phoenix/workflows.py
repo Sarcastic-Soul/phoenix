@@ -14,6 +14,7 @@ Everything a client sends is checked here before it reaches the store, so a
 bad submission gets one clear error message.
 """
 
+import random
 import re
 import uuid
 from typing import Any, Callable, Dict, List, Tuple
@@ -138,3 +139,27 @@ def _check_input_values(data: Dict[str, Any]) -> None:
                 or not 0 < amount <= MAX_AMOUNT):
             raise InvalidWorkflow(
                 f"amount must be a whole number from 1 to {MAX_AMOUNT}")
+
+
+def sample_transfers(count: int, seed: Any = None, prefix: str = "transfer",
+                     start: int = 1) -> List[Dict[str, Any]]:
+    """Makes random but valid transfer workflows for demos and chaos runs.
+
+    Args:
+        count: How many to make.
+        seed: Seed for the random choices, so a run can be repeated.
+        prefix: Workflow id prefix.
+        start: Number of the first workflow, so batches get unique ids.
+    """
+    rng = random.Random(seed)
+    accounts = sorted(ledger.DEFAULT_ACCOUNTS)
+    transfers = []
+    for number in range(start, start + count):
+        source, target = rng.sample(accounts, 2)
+        transfers.append({
+            "id": f"{prefix}-{number:04d}",
+            "steps": ["debit", "credit", "notify"],
+            "input": {"from": source, "to": target,
+                      "amount": rng.randint(1, 100)},
+        })
+    return transfers

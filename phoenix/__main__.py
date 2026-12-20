@@ -7,6 +7,7 @@ Commands:
   status   show workflow progress
   kill     hard-kill one process (coordinator, ledger, worker-N, worker)
   audit    check the invariants against a running system
+  chaos    kill processes at random for a while, then prove nothing broke
 
 Exit codes: 0 success, 1 error, 2 bad usage, 3 an invariant failed,
 4 no running system found.
@@ -54,6 +55,22 @@ def _probability(text: str) -> float:
     return value
 
 
+def _crash_at(text: str) -> str:
+    from phoenix import worker  # pylint: disable=import-outside-toplevel
+    try:
+        worker.parse_crash_at(text)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(str(err)) from err
+    return text
+
+
+def _positive_float(text: str) -> float:
+    value = float(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be more than 0")
+    return value
+
+
 def _positive_int(text: str) -> int:
     value = int(text)
     if value < 1:
@@ -84,6 +101,10 @@ def build_parser() -> argparse.ArgumentParser:
                          metavar="P",
                          help="chance a worker freezes past its lease")
         sub.add_argument("--seed", type=int, default=None)
+        sub.add_argument("--crash-at", type=_crash_at, default=None,
+                         metavar="STEP:WHEN",
+                         help="every worker dies once at this point, e.g. "
+                              "debit:after (WHEN is before or after)")
 
     demo = commands.add_parser("demo", help="run a full demo and audit it")
     add_system_options(demo)
@@ -109,6 +130,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     commands.add_parser("audit", help="check invariants on a running system")
 
+    chaos = commands.add_parser(
+        "chaos", help="kill processes at random, then check every invariant")
+    chaos.add_argument("--duration", type=_positive_float, default=30.0,
+                       metavar="SECONDS", help="length of the chaos window")
+    chaos.add_argument("--seed", type=int, default=None,
+                       help="fixes kills, workload and faults (default: random)")
+    chaos.add_argument("--kill-every", type=_positive_float, default=2.0,
+                       metavar="SECONDS", help="average gap between kills")
+    chaos.add_argument("--rate", type=_positive_float, default=3.0,
+                       help="workflows submitted per second")
+    chaos.add_argument("--workers", type=_positive_int, default=3)
+    chaos.add_argument("--unsafe", action="store_true",
+                       help="turn OFF the ledger's fencing and dedup")
+    chaos.add_argument("--crash-after-effect", type=_probability,
+                       default=0.05, metavar="P")
+    chaos.add_argument("--stall", type=_probability, default=0.05,
+                       metavar="P")
+    chaos.add_argument("--verbose", action="store_true",
+                       help="show every process's log lines")
+
     # Internal: how the supervisor starts each process. Given no help text,
     # so argparse leaves it out of --help.
     run = commands.add_parser("_run")
@@ -122,6 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--crash-after-effect", type=_probability, default=0.0)
     run.add_argument("--stall", type=_probability, default=0.0)
     run.add_argument("--seed", type=int, default=None)
+    run.add_argument("--crash-at", type=_crash_at, default=None)
     return parser
 
 
@@ -192,22 +234,6 @@ def _submit_all(coordinator_url: str,
     return failures
 
 
-def _demo_transfers(count: int, seed: Optional[int]) -> List[Dict[str, Any]]:
-    from phoenix import ledger  # pylint: disable=import-outside-toplevel
-    rng = random.Random(seed)
-    accounts = sorted(ledger.DEFAULT_ACCOUNTS)
-    transfers = []
-    for number in range(1, count + 1):
-        source, target = rng.sample(accounts, 2)
-        transfers.append({
-            "id": f"transfer-{number:03d}",
-            "steps": ["debit", "credit", "notify"],
-            "input": {"from": source, "to": target,
-                      "amount": rng.randint(1, 100)},
-        })
-    return transfers
-
-
 def _audit(cluster: Dict[str, Any]) -> bool:
     from phoenix import audit  # pylint: disable=import-outside-toplevel
     state = _get(cluster["coordinator_url"] + "/state")
@@ -245,7 +271,7 @@ def _options(args: argparse.Namespace) -> Any:
     return supervisor.Options(
         data_dir=args.data_dir, workers=args.workers, unsafe=args.unsafe,
         crash_after_effect=args.crash_after_effect, stall=args.stall,
-        seed=args.seed)
+        seed=args.seed, crash_at=args.crash_at)
 
 
 def cmd_up(args: argparse.Namespace) -> int:
@@ -271,7 +297,8 @@ def cmd_demo(args: argparse.Namespace) -> int:
     try:
         system.start()
         log.say("supervisor", f"dashboard: {system.coordinator_url}/")
-        transfers = _demo_transfers(args.workflows, args.seed)
+        from phoenix import workflows  # pylint: disable=import-outside-toplevel
+        transfers = workflows.sample_transfers(args.workflows, args.seed)
         _submit_all(system.coordinator_url, transfers)
         log.say("supervisor", f"submitted {len(transfers)} transfers. Try "
                 "in another terminal: python3 -m phoenix kill coordinator")
@@ -365,6 +392,23 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0 if passed else EXIT_INVARIANT_FAILED
 
 
+def cmd_chaos(args: argparse.Namespace) -> int:
+    from phoenix import chaos  # pylint: disable=import-outside-toplevel
+    _stop_on_sigterm()
+    seed = args.seed if args.seed is not None else random.randrange(10_000)
+    report = chaos.run(chaos.Config(
+        data_dir=args.data_dir, duration=args.duration, seed=seed,
+        kill_every=args.kill_every, rate=args.rate, workers=args.workers,
+        unsafe=args.unsafe, crash_after_effect=args.crash_after_effect,
+        stall=args.stall, verbose=args.verbose))
+    print(chaos.format_report(report))
+    if not report["passed"]:
+        print(f"repeat these faults with: python3 -m phoenix chaos --seed "
+              f"{seed} --duration {args.duration:g}"
+              + (" --unsafe" if args.unsafe else ""))
+    return 0 if report["passed"] else EXIT_INVARIANT_FAILED
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """Runs one process of the system. Used by the supervisor only."""
     # Imported here so `--help` and `--version` stay fast and so each
@@ -378,7 +422,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         ledger_server.serve(args.port, args.db, safe=not args.unsafe)
     else:
         from phoenix import worker
-        faults = worker.Faults(args.crash_after_effect, args.stall, args.seed)
+        crash_at = (worker.parse_crash_at(args.crash_at)
+                    if args.crash_at else None)
+        faults = worker.Faults(args.crash_after_effect, args.stall, args.seed,
+                               crash_at)
         try:
             worker.Worker(args.name, args.coordinator, args.ledger,
                           faults).run()
@@ -398,6 +445,7 @@ def _dashboard_html() -> Optional[bytes]:
 _COMMANDS = {
     "demo": cmd_demo, "up": cmd_up, "submit": cmd_submit,
     "status": cmd_status, "kill": cmd_kill, "audit": cmd_audit,
+    "chaos": cmd_chaos,
     "_run": cmd_run,
 }
 

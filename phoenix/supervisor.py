@@ -44,18 +44,24 @@ class Options:
         unsafe: Start the ledger with fencing and dedup turned off.
         crash_after_effect: Per-step chance a worker exits after the effect.
         stall: Per-step chance a worker freezes past its lease.
-        seed: Seed for worker fault injection; worker N uses seed + N.
+        seed: Seed for worker fault injection. Each worker, and each restart
+            of it, derives its own seed from this one.
+        quiet: Hide the child processes' log lines (errors still show).
+        crash_at: "STEP:before" or "STEP:after" crash point for workers.
     """
 
     def __init__(self, data_dir: str, workers: int = 3, unsafe: bool = False,
                  crash_after_effect: float = 0.0, stall: float = 0.0,
-                 seed: Optional[int] = None) -> None:
+                 seed: Optional[int] = None, quiet: bool = False,
+                 crash_at: Optional[str] = None) -> None:
         self.data_dir = data_dir
         self.workers = workers
         self.unsafe = unsafe
         self.crash_after_effect = crash_after_effect
         self.stall = stall
         self.seed = seed
+        self.quiet = quiet
+        self.crash_at = crash_at
 
 
 def reset_data_dir(data_dir: str) -> None:
@@ -109,6 +115,8 @@ class Supervisor:
                       "--ledger", self.ledger_url,
                       "--crash-after-effect", str(opts.crash_after_effect),
                       "--stall", str(opts.stall)]
+        if opts.crash_at:
+            cmd += ["--crash-at", opts.crash_at]
         if opts.seed is not None:
             # A different seed per restart too, so a restarted worker does
             # not replay the exact same faults forever.
@@ -131,7 +139,9 @@ class Supervisor:
 
     def _spawn(self, name: str) -> None:
         with self._lock:
-            self._children[name] = subprocess.Popen(self._command(name))
+            self._children[name] = subprocess.Popen(
+                self._command(name),
+                stdout=subprocess.DEVNULL if self.options.quiet else None)
 
     @staticmethod
     def _wait_healthy(url: str, timeout: float = 15.0) -> None:
@@ -186,7 +196,8 @@ class Supervisor:
         for name, code in dead:
             if self._stopping.is_set():
                 return
-            log.say("supervisor", f"{name} died (exit {code}); restarting")
+            if not self.options.quiet:
+                log.say("supervisor", f"{name} died (exit {code}); restarting")
             time.sleep(RESTART_DELAY_SECONDS)
             self._restarts[name] = self._restarts.get(name, 0) + 1
             self._spawn(name)
