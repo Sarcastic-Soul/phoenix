@@ -254,7 +254,7 @@ def _build_report(config: Config, system: supervisor_lib.Supervisor,
     # A workload the coordinator refused was never tested, so it fails
     # the run instead of being silently dropped.
     results.append(audit.Result(
-        "every submission accepted", not submitter.rejected,
+        "no submission rejected", not submitter.rejected,
         f"{len(submitter.rejected)} rejected" if submitter.rejected
         else "none rejected"))
     events = state["event_totals"]
