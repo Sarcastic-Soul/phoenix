@@ -10,6 +10,7 @@ from typing import Any, Dict, NamedTuple, Optional
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXIT_INVARIANT_FAILED = 3
 EXIT_NOT_RUNNING = 4
+EXIT_UNSETTLED = 5
 # A 1-second lease instead of 3 makes every crash cost a third as long.
 FAST_LEASE = "1.0"
 

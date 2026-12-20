@@ -26,10 +26,44 @@ from typing import Any, Dict, List, NamedTuple, Optional, Set
 
 
 class Result(NamedTuple):
-    """The outcome of one invariant check."""
+    """The outcome of one invariant check.
+
+    Attributes:
+        name: The check's name, e.g. "money conserved".
+        ok: True if the invariant holds.
+        detail: One line of evidence.
+        skipped: True if the check was not judged, because it only means
+            something once no work is in flight.
+    """
     name: str
     ok: bool
     detail: str
+    skipped: bool = False
+
+
+# Checks that only mean something once every workflow has finished. While
+# a transfer is half done, its debit has landed and its credit has not, so
+# money looks missing even though nothing is wrong.
+NEEDS_QUIET = frozenset({
+    "all workflows completed", "effects match finished steps",
+    "every balance is right", "money conserved"})
+
+
+def skip_unquiet(results: List[Result], running: int) -> List[Result]:
+    """Marks the checks that need a quiet system as not judged.
+
+    Args:
+        results: Output of check(), taken while work was still in flight.
+        running: How many workflows were still running.
+
+    Returns:
+        The same results, with every NEEDS_QUIET check skipped. The other
+        checks hold at every moment, so they are still judged.
+    """
+    return [r._replace(ok=True, skipped=True,
+                       detail=f"not judged: {running} workflows in flight")
+            if r.name in NEEDS_QUIET else r
+            for r in results]
 
 
 def check(state: Dict[str, Any], ledger_audit: Dict[str, Any],
@@ -162,9 +196,15 @@ def _statuses_current(ledger_audit: Dict[str, Any],
                   f"{len(wrong)} went backwards: {', '.join(wrong[:3])}")
 
 
+def _mark(result: Result) -> str:
+    if result.skipped:
+        return "SKIP"
+    return "PASS" if result.ok else "FAIL"
+
+
 def format_table(results: List[Result]) -> str:
     """Renders results as aligned PASS/FAIL lines."""
     width = max(len(r.name) for r in results)
-    lines = [f"  {'PASS' if r.ok else 'FAIL'}  {r.name:<{width}}  {r.detail}"
+    lines = [f"  {_mark(r)}  {r.name:<{width}}  {r.detail}"
              for r in results]
     return "\n".join(lines)

@@ -6,9 +6,10 @@ verifier that never fails proves nothing.
 """
 
 import unittest
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from unittest import mock
 
+from phoenix import audit
 from phoenix import chaos
 from tests import support
 
@@ -70,15 +71,28 @@ def _healthy_replies(url: str) -> Any:
 class ChaosReportTest(unittest.TestCase):
     """The verifier's own checks, on canned replies (no processes)."""
 
-    def _report(self, accepted: int, rejected: List[str]) -> Dict[str, Any]:
+    def _report(self, accepted: int, rejected: List[str],
+                settled_in: Optional[float] = 1.0,
+                **ledger_changes: Any) -> Dict[str, Any]:
         submitter = chaos.Submitter("http://coordinator")
         submitter.accepted, submitter.rejected = accepted, rejected
+
+        def replies(url: str) -> Any:
+            reply = _healthy_replies(url)
+            if url.endswith("/audit"):
+                reply.update(ledger_changes)
+            if settled_in is None and url.endswith("/state"):
+                reply["counts"]["RUNNING"] = 1
+            return reply
+
         with mock.patch.object(chaos, "_fetch",
-                               lambda _system, url: _healthy_replies(url)):
-            return chaos._build_report(  # pylint: disable=protected-access
+                               lambda _system, url: replies(url)):
+            report = chaos._build_report(  # pylint: disable=protected-access
                 chaos.Config("unused"), _FakeSystem(), [],
                 {"worker": 1, "coordinator": 0, "ledger": 0}, submitter,
-                settled_in=1.0)
+                settled_in=settled_in)
+        report["report_path"] = "unused"
+        return report
 
     def _failed(self, report: Dict[str, Any]) -> List[str]:
         return [r["name"] for r in report["invariants"] if not r["ok"]]
@@ -98,16 +112,31 @@ class ChaosReportTest(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertEqual(self._failed(report), ["no submission rejected"])
 
-    def test_run_that_never_settled_fails(self) -> None:
-        submitter = chaos.Submitter("http://coordinator")
-        submitter.accepted = 1
-        with mock.patch.object(chaos, "_fetch",
-                               lambda _system, url: _healthy_replies(url)):
-            report = chaos._build_report(  # pylint: disable=protected-access
-                chaos.Config("unused"), _FakeSystem(), [],
-                {"worker": 0, "coordinator": 0, "ledger": 0}, submitter,
-                settled_in=None)
+    def test_healthy_run_verdict_is_pass(self) -> None:
+        report = self._report(accepted=1, rejected=[])
+        self.assertEqual(report["verdict"], chaos.PASS)
+
+    def test_run_that_never_settled_is_unsettled_not_failed(self) -> None:
+        # Half-done transfers make money look missing; that is liveness,
+        # not safety, so it must not read as FAIL.
+        # Fake state: one finished workflow plus one still running.
+        report = self._report(accepted=2, rejected=[], settled_in=None,
+                              total_balance=1995)
         self.assertFalse(report["passed"])
+        self.assertEqual(report["verdict"], chaos.UNSETTLED)
+        skipped = {r["name"] for r in report["invariants"] if r["skipped"]}
+        self.assertEqual(skipped, set(audit.NEEDS_QUIET))
+        self.assertIn("UNSETTLED", chaos.format_report(report))
+        self.assertIn("1 still running", chaos.format_report(report))
+
+    def test_unsettled_run_with_a_duplicate_is_still_a_failure(self) -> None:
+        # "No effect applied twice" holds at every moment, so it is judged
+        # even while work is in flight.
+        report = self._report(
+            accepted=2, rejected=[], settled_in=None,
+            applied_more_than_once=[{"key": "t1/0", "times": 2}])
+        self.assertEqual(report["verdict"], chaos.FAIL)
+        self.assertEqual(self._failed(report), ["no effect applied twice"])
 
 
 def _chaos(*extra_args: str) -> support.Run:
@@ -143,6 +172,19 @@ class ChaosRunTest(unittest.TestCase):
         self.assertIn("repeat these faults with", result.stdout)
         self.assertIsNotNone(result.chaos_report["settled_in_seconds"],
                              "must fail on the audit, not on a timeout")
+
+    def test_run_out_of_settle_time_is_unsettled(self) -> None:
+        # 20 transfers cannot finish in a quarter second.
+        result = support.run_phoenix(
+            "chaos", "--seed", "4", "--duration", "2", "--rate", "10",
+            "--stall", "0", "--crash-after-effect", "0",
+            "--settle-timeout", "0.25", timeout=120)
+        self.assertEqual(result.returncode, support.EXIT_UNSETTLED,
+                         result.output)
+        self.assertIn("UNSETTLED", result.stdout)
+        self.assertIn("SKIP  money conserved", result.stdout)
+        self.assertIn("PASS  no effect applied twice", result.stdout)
+        self.assertIn("--settle-timeout 0.25", result.stdout)
 
 
 if __name__ == "__main__":

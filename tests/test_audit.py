@@ -98,6 +98,15 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(_failed(audit.check(**data)),
                          ["every status is current"])
 
+    def test_skip_unquiet_keeps_the_always_true_checks(self) -> None:
+        data = _healthy()
+        data["ledger_audit"]["total_balance"] = 1995
+        results = audit.skip_unquiet(audit.check(**data), running=1)
+        self.assertEqual(_failed(results), [])
+        table = audit.format_table(results)
+        self.assertIn("SKIP  money conserved", table)
+        self.assertIn("PASS  no effect applied twice", table)
+
     def test_checks_do_not_change_their_inputs(self) -> None:
         data = _healthy()
         before = copy.deepcopy(data)

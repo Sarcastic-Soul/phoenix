@@ -32,6 +32,7 @@ DEMO_SPREAD_SECONDS = 20.0
 EXIT_ERROR = 1
 EXIT_INVARIANT_FAILED = 3
 EXIT_NOT_RUNNING = 4
+EXIT_UNSETTLED = 5
 
 
 class CliError(Exception):
@@ -186,6 +187,10 @@ def build_parser() -> argparse.ArgumentParser:
                        default=0.05, metavar="P")
     chaos.add_argument("--stall", type=_probability, default=0.05,
                        metavar="P")
+    chaos.add_argument("--settle-timeout", type=_bounded_float(0, 3600),
+                       default=90.0, metavar="SECONDS",
+                       help="how long to wait for work to finish after the "
+                            "window before judging the run")
     chaos.add_argument("--verbose", action="store_true",
                        help="show every process's log lines")
 
@@ -553,17 +558,20 @@ def cmd_chaos(args: argparse.Namespace) -> int:
         data_dir=args.data_dir, duration=args.duration, seed=seed,
         kill_every=args.kill_every, rate=args.rate, workers=args.workers,
         unsafe=args.unsafe, crash_after_effect=args.crash_after_effect,
-        stall=args.stall, verbose=args.verbose))
+        stall=args.stall, settle_timeout=args.settle_timeout,
+        verbose=args.verbose))
     print(chaos.format_report(report))
-    if not report["passed"]:
+    if report["verdict"] != chaos.PASS:
         print("repeat these faults with: python3 -m phoenix chaos "
               f"--seed {seed} --duration {args.duration:g} "
               f"--kill-every {args.kill_every:g} --rate {args.rate:g} "
               f"--workers {args.workers} "
               f"--crash-after-effect {args.crash_after_effect:g} "
-              f"--stall {args.stall:g}"
+              f"--stall {args.stall:g} "
+              f"--settle-timeout {args.settle_timeout:g}"
               + (f" --unsafe {args.unsafe}" if args.unsafe else ""))
-    return 0 if report["passed"] else EXIT_INVARIANT_FAILED
+    return {chaos.PASS: 0, chaos.UNSETTLED: EXIT_UNSETTLED}.get(
+        report["verdict"], EXIT_INVARIANT_FAILED)
 
 
 def cmd_run(args: argparse.Namespace) -> int:

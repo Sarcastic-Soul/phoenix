@@ -122,7 +122,7 @@ Each guard has its own job, and the tests show that neither can stand in for the
 - **Ledger.** Ten accounts holding 1000 each. It applies debits, credits and notifications, with the dedup and fencing checks above, and logs every attempt for the audit.
 - **Workers.** They claim a step, do it, call the ledger and report back. While a service is down they retry with backoff and jitter. For testing they can crash or stall on purpose: at random (`--crash-after-effect P`, `--stall P`) or at one exact point (`--crash-at STEP:before|after`).
 - **Supervisor.** Plays the part of systemd or Kubernetes: it starts every process and restarts any that dies.
-- **Chaos verifier.** A seeded kill schedule plus a steady stream of new transfers, then a pause for the system to settle, then the audit. The same seed gives the same kill schedule, the same transfers and the same worker faults, so a failure can be replayed. Exact counts still vary a little, because real processes race.
+- **Chaos verifier.** A seeded kill schedule plus a steady stream of new transfers, then a pause for the system to settle (`--settle-timeout`, default 90 s), then the audit. If time runs out first, the checks that only mean something on a quiet system (money conserved, balances, effects match) are skipped, the ones that hold at every moment (nothing applied twice, no status gone backwards) are still judged, and the run reads **UNSETTLED** instead of FAIL: too slow is not the same as wrong. The same seed gives the same kill schedule, the same transfers and the same worker faults, so a failure can be replayed. Exact counts still vary a little, because real processes race.
 
 ## The audit
 
@@ -154,11 +154,11 @@ A transfer has three steps (debit, credit, notify), and a worker can die on eith
 | `status` | progress and per-step attempts |
 | `kill TARGET` | `kill -9` one process: `coordinator`, `ledger`, `worker-N`, or `worker` |
 | `audit` | run the audit against the running system |
-| `chaos` | random kills plus a workload, then the audit (`--seed`, `--duration`, `--unsafe [dedup\|fencing\|all]`) |
+| `chaos` | random kills plus a workload, then the audit (`--seed`, `--duration`, `--settle-timeout`, `--unsafe [dedup\|fencing\|all]`) |
 
 Fault flags for `demo`, `up` and `chaos`: `--crash-after-effect P`, `--stall P`, `--workers N`, `--seed N`, `--unsafe [GUARD]`; `demo` and `up` also take `--crash-at STEP:WHEN` and `--stall-at STEP`.
 
-Exit codes: `0` OK, `1` error, `2` bad usage, `3` an invariant failed, `4` no running system.
+Exit codes: `0` OK, `1` error, `2` bad usage, `3` an invariant failed, `4` no running system, `5` chaos ran out of settle time with no safety check failed (UNSETTLED).
 
 A workflow is JSON like `examples/transfer.json`:
 

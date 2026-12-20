@@ -48,7 +48,7 @@ This file walks through every place a crash can land and what keeps the result r
 - For the public status it checks only finished workflows, and only the step number.
 - It counts workflows against accepted submissions; it does not compare their ids.
 - It only sees the ledger. An effect on some other system would need its own check.
-- A run that has not settled when the time runs out also fails the effect and balance checks, because steps are still in flight. That is a liveness failure, not lost money; "all workflows completed" fails too, which tells the two apart.
+- Half-done work looks like an error: a transfer whose debit landed and whose credit has not yet makes money look missing. So when chaos runs out of settle time, the four checks that need a quiet system are skipped and the run reads UNSETTLED (exit 5), not FAIL. The checks that hold at every moment (nothing applied twice, no status gone backwards, every submission accounted for) are still judged, and any of them failing still makes it FAIL.
 
 ## Faults that are not injected
 

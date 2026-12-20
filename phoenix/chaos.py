@@ -260,6 +260,9 @@ def _build_report(config: Config, system: supervisor_lib.Supervisor,
         "no submission rejected", not submitter.rejected,
         f"{len(submitter.rejected)} rejected" if submitter.rejected
         else "none rejected"))
+    running = state["counts"]["RUNNING"]
+    if settled_in is None:
+        results = audit.skip_unquiet(results, running)
     events = state["event_totals"]
     return {
         "seed": config.seed,
@@ -271,7 +274,9 @@ def _build_report(config: Config, system: supervisor_lib.Supervisor,
         "kill_schedule": schedule,
         "workflows_submitted": submitter.accepted,
         "workflows_rejected": submitter.rejected,
+        "settle_timeout": config.settle_timeout,
         "settled_in_seconds": settled_in,
+        "still_running": running,
         "leases_taken_over": events.get("lease_taken_over", 0),
         "stale_completions_rejected": events.get(
             "stale_completion_rejected", 0),
@@ -279,8 +284,36 @@ def _build_report(config: Config, system: supervisor_lib.Supervisor,
         "ledger_attempts": ledger_audit["attempts"],
         "stale_status_writes_fenced": ledger_audit["status_writes"]["stale"],
         "invariants": [r._asdict() for r in results],
+        "verdict": verdict(results, settled_in is not None),
         "passed": all(r.ok for r in results) and settled_in is not None,
     }
+
+
+PASS = "PASS"
+FAIL = "FAIL"
+UNSETTLED = "UNSETTLED"
+
+
+def verdict(results: List[audit.Result], settled: bool) -> str:
+    """PASS, FAIL (a safety check failed) or UNSETTLED (too slow).
+
+    A run that ran out of settle time is not a safety failure by itself:
+    it means work was still in flight, not that money was lost. It is
+    FAIL only if a check that holds at every moment failed anyway.
+    """
+    if not all(r.ok for r in results):
+        return FAIL
+    return PASS if settled else UNSETTLED
+
+
+_VERDICT_LINES = {
+    PASS: "PASS",
+    FAIL: "FAIL",
+    UNSETTLED: ("UNSETTLED: no safety check failed, but work was still in "
+                "flight when time ran out.\nThat is a liveness problem "
+                "(too slow), not lost or doubled money. Try a longer "
+                "--settle-timeout."),
+}
 
 
 def format_report(report: Dict[str, Any]) -> str:
@@ -289,7 +322,8 @@ def format_report(report: Dict[str, Any]) -> str:
     attempts = report["ledger_attempts"]
     settled = (f"settled in {report['settled_in_seconds']}s"
                if report["settled_in_seconds"] is not None
-               else "DID NOT SETTLE before the timeout")
+               else f"{report['still_running']} still running after the "
+               f"{report['settle_timeout']:g}s settle timeout")
     lines = [
         "",
         f"chaos run, seed {report['seed']}, {report['duration']:g}s, ledger "
@@ -307,7 +341,7 @@ def format_report(report: Dict[str, Any]) -> str:
         "",
         audit.format_table([audit.Result(**r) for r in report["invariants"]]),
         "",
-        "PASS" if report["passed"] else "FAIL",
+        _VERDICT_LINES[report["verdict"]],
         f"report: {report['report_path']}",
     ]
     return "\n".join(lines)
