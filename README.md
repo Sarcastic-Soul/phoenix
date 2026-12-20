@@ -7,6 +7,7 @@ PHOENIX is a small durable workflow engine you can `kill -9` at any moment, plus
 - **Lane:** Endurance (several parts that work together, runnable from a clean checkout)
 - **Language:** Python 3.10+, standard library only. Nothing to install, no Docker.
 - **Runs on:** Linux, macOS and Windows. CI runs every test on all three, on Python 3.10 and 3.13.
+- **Demo video (2 min):** https://www.youtube.com/watch?v=Fd3n8xVwlls
 
 ![The PHOENIX dashboard during a demo run](docs/dashboard.png)
 
@@ -227,5 +228,6 @@ PHOENIX was built with Claude Code (Anthropic's coding agent) as a pair programm
 - **Choosing what to build.** I picked the Endurance lane. Claude then ran a brainstorm with several agents, each looking from a different angle (judging fit, demo, technical risk), and we picked PHOENIX from the shortlist.
 - **Writing the code.** Claude wrote most of the code and tests under my direction, in small commits. I set the rules (standard library only, plain-English docs, never claim "exactly once") and checked the results.
 - **Reviewing it.** We used AI agents as reviewers in rounds: four in parallel (protocol correctness, processes and platforms, hostile input, tests and claims), then a regression round after the fixes, then judging agents that scored it against the contest rubric. Every finding was checked with a test or a command before it was fixed. The mutation testing above came from one of those reviewers.
+- **The demo video.** Claude wrote the script and the slides, and a tool drove a real terminal and the live dashboard to record it. The narration is a text-to-speech voice (Kokoro), not a person.
 
 Every claim in this README is backed by a test or a command you can run yourself.
